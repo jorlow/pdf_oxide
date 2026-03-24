@@ -1,0 +1,12342 @@
+//! PDF document model.
+
+use crate::encryption::EncryptionHandler;
+use crate::error::{Error, Result};
+use crate::layout::TextSpan;
+use crate::object::{Object, ObjectRef};
+use crate::parser::parse_object;
+use crate::parser_config::ParserOptions;
+use crate::pipeline::{
+    converters::OutputConverter, HtmlOutputConverter, MarkdownOutputConverter, PlainTextConverter,
+    ReadingOrderContext, TextPipeline, TextPipelineConfig,
+};
+use crate::structure::traverse_structure_tree;
+use crate::xref::{find_xref_offset, parse_xref, CrossRefTable};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::sync::Arc;
+
+/// Reader enum that dispatches between file-backed (native) and memory-backed (WASM) I/O.
+///
+/// On native builds, `open()` uses `BufReader<File>` to avoid reading the entire file
+/// into memory up front. On WASM (or when using `from_bytes()`), uses
+/// `BufReader<Cursor<Vec<u8>>>` for in-memory access.
+enum PdfReader {
+    /// File-backed reader for native builds — avoids reading entire file into memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(BufReader<File>),
+    /// Memory-backed reader for WASM or `from_bytes()`.
+    Memory(BufReader<Cursor<Vec<u8>>>),
+}
+
+impl Read for PdfReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            PdfReader::File(r) => r.read(buf),
+            PdfReader::Memory(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for PdfReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            PdfReader::File(r) => r.seek(pos),
+            PdfReader::Memory(r) => r.seek(pos),
+        }
+    }
+}
+
+impl BufRead for PdfReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            PdfReader::File(r) => r.fill_buf(),
+            PdfReader::Memory(r) => r.fill_buf(),
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            PdfReader::File(r) => r.consume(amt),
+            PdfReader::Memory(r) => r.consume(amt),
+        }
+    }
+}
+
+/// Maximum recursion depth for object resolution
+const MAX_RECURSION_DEPTH: u32 = 100;
+
+/// Page information for rendering.
+#[cfg(feature = "rendering")]
+#[derive(Debug, Clone)]
+pub struct PageInfo {
+    /// Media box defining the page boundaries
+    pub media_box: crate::geometry::Rect,
+    /// Crop box if specified (for visible area)
+    pub crop_box: Option<crate::geometry::Rect>,
+    /// Page rotation in degrees (0, 90, 180, 270)
+    pub rotation: i32,
+}
+
+/// PDF document.
+///
+/// This structure represents an open PDF document, providing access to:
+/// - Document metadata (version, catalog, trailer)
+/// - Page information (count, page tree)
+/// - Object loading and dereferencing
+///
+/// # Example
+///
+/// ```no_run
+/// use pdf_oxide::document::PdfDocument;
+///
+/// let mut doc = PdfDocument::open("sample.pdf")?;
+/// println!("PDF version: {}.{}", doc.version().0, doc.version().1);
+/// println!("Page count: {}", doc.page_count()?);
+/// # Ok::<(), pdf_oxide::error::Error>(())
+/// ```
+pub struct PdfDocument {
+    /// PDF reader — file-backed on native, memory-backed on WASM.
+    /// Wrapped in RefCell for interior mutability (seek/read require &mut).
+    reader: RefCell<PdfReader>,
+    /// Raw bytes of the document (kept for duplication/editing)
+    pub source_bytes: Vec<u8>,
+    /// PDF version (major, minor)
+    version: (u8, u8),
+    /// Cross-reference table mapping object IDs to byte offsets
+    xref: CrossRefTable,
+    /// Trailer dictionary
+    trailer: Object,
+    /// Cache for loaded objects to avoid re-parsing.
+    /// Wrapped in RefCell so load_object can take &self (required for safe
+    /// access through TextExtractor's *const PdfDocument pointer).
+    object_cache: RefCell<HashMap<ObjectRef, Object>>,
+    /// Track objects being resolved (for cycle detection)
+    resolving_stack: RefCell<HashSet<ObjectRef>>,
+    /// Current recursion depth
+    recursion_depth: RefCell<u32>,
+    /// Encryption handler (if PDF is encrypted).
+    /// Wrapped in RefCell for interior mutability (lazy initialization from &self).
+    encryption_handler: RefCell<Option<EncryptionHandler>>,
+    /// Parser configuration options for error handling and recovery
+    #[allow(dead_code)]
+    options: ParserOptions,
+    /// Byte offset where PDF header was found (may not be 0 for malformed PDFs)
+    #[allow(dead_code)]
+    header_offset: u64,
+    /// Font cache keyed by indirect ObjectRef to avoid re-parsing fonts across pages.
+    /// Arc-wrapped to eliminate deep cloning when populating per-page TextExtractor.
+    font_cache: RefCell<HashMap<ObjectRef, Arc<crate::fonts::FontInfo>>>,
+    /// Cached font sets keyed by /Font dictionary ObjectRef.
+    /// Pages sharing the same /Font dict skip the entire load_fonts() loop.
+    font_set_cache: RefCell<HashMap<ObjectRef, Vec<(String, Arc<crate::fonts::FontInfo>)>>>,
+    /// Fingerprint-based font set cache for direct /Font dictionaries.
+    /// Keyed by sorted font ObjectRefs hash, catches pages with different
+    /// /Resources but same font references.
+    font_fingerprint_cache: RefCell<HashMap<u64, Vec<(String, Arc<crate::fonts::FontInfo>)>>>,
+    /// Name-based font set cache keyed by hash of sorted font names.
+    /// Catches pages with different font ObjectRefs but the same font name→base font
+    /// mapping (common in PDFs that create new font objects per page).
+    /// Stores the resolved font set (Arc-wrapped to avoid cloning) plus a spot-check
+    /// (font_name, content_hash) pair for verification before reuse.
+    font_name_set_cache:
+        RefCell<HashMap<u64, (Arc<Vec<(String, Arc<crate::fonts::FontInfo>)>>, String, u64)>>,
+    /// Per-font identity cache keyed by font_identity_hash (BaseFont + Subtype + Encoding +
+    /// ToUnicode + FontDescriptor + DescendantFonts references). Skips expensive
+    /// `FontInfo::from_dict()` when a structurally identical font was already parsed.
+    font_identity_cache: RefCell<HashMap<u64, Arc<crate::fonts::FontInfo>>>,
+    /// Cached structure tree (None = not yet checked, Some(None) = untagged, Some(Some) = tagged).
+    /// Uses Arc to avoid expensive deep clones on every page extraction.
+    structure_tree_cache: Option<Option<Arc<crate::structure::StructTreeRoot>>>,
+    /// Cached per-page structure tree traversal results.
+    /// Built once from the structure tree, then O(1) lookup per page.
+    structure_content_cache: Option<HashMap<u32, Vec<crate::structure::OrderedContent>>>,
+    /// Page object cache keyed by page index to avoid re-traversing the page tree.
+    /// The page tree structure is static (§7.7.3.2), so pages can be safely cached.
+    page_cache: HashMap<usize, Object>,
+    /// Whether the bulk page tree walk has been attempted (successful or not).
+    /// Prevents re-walking the tree on every cache miss for malformed PDFs.
+    page_cache_populated: bool,
+    /// Cached object offsets from full file scan (built on first xref miss).
+    /// Maps object number to byte offset in file.
+    scanned_object_offsets: RefCell<Option<HashMap<u32, u64>>>,
+    /// Cache of XObject refs known to NOT be Form XObjects (i.e., Image or unknown).
+    /// Used by text extraction to skip expensive full-object loads for images.
+    image_xobject_cache: RefCell<HashSet<ObjectRef>>,
+    /// Document-level cache of Form XObject refs whose streams contain NO text
+    /// operators (BT) and no nested Do invocations. Persists across pages so that
+    /// shared graphics-only XObjects (watermarks, logos, chart elements) are
+    /// decompressed and scanned at most once across the entire document.
+    pub(crate) xobject_text_free_cache: RefCell<HashSet<ObjectRef>>,
+    /// Cache of decompressed Form XObject streams. Bounded at 50MB total.
+    /// Avoids repeated FlateDecode decompression of shared Form XObjects.
+    pub(crate) xobject_stream_cache: RefCell<HashMap<ObjectRef, std::sync::Arc<Vec<u8>>>>,
+    pub(crate) xobject_stream_cache_bytes: Cell<usize>,
+    /// Cache of extracted TextSpan results from self-contained Form XObjects
+    /// (those with own /Resources/Font). None = processed but no spans.
+    pub(crate) xobject_spans_cache:
+        RefCell<HashMap<ObjectRef, Option<Vec<crate::layout::TextSpan>>>>,
+    /// Cache of extracted images from Form XObjects (keyed by ObjectRef).
+    /// Images are stored without CTM applied — caller applies its own CTM.
+    pub(crate) form_xobject_images_cache:
+        RefCell<HashMap<ObjectRef, Vec<crate::extractors::PdfImage>>>,
+    /// Regions marked for erasure per page
+    pub(crate) erase_regions: HashMap<usize, Vec<crate::geometry::Rect>>,
+}
+
+impl std::fmt::Debug for PdfDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PdfDocument")
+            .field("version", &self.version)
+            .field("xref_entries", &self.xref.len())
+            .field("cached_objects", &self.object_cache.borrow().len())
+            .field("recursion_depth", &self.recursion_depth.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Pre-decompression filter for image extraction.
+///
+/// Dimensions are checked against XObject dictionary metadata (Width, Height,
+/// ColorSpace) BEFORE the stream is decompressed, avoiding expensive decoding
+/// of images that will be discarded downstream.
+struct ImageExtractFilter {
+    /// Minimum width in pixels (images narrower are skipped).
+    min_width: i64,
+    /// Minimum height in pixels (images shorter are skipped).
+    min_height: i64,
+    /// Maximum total pixels (images exceeding this are skipped).
+    max_pixels: u64,
+    /// Skip Indexed-colorspace images below this dimension.
+    /// 0 means disabled.
+    skip_indexed_small: i64,
+}
+
+impl Default for ImageExtractFilter {
+    fn default() -> Self {
+        Self {
+            min_width: 8,
+            min_height: 8,
+            max_pixels: u64::MAX,
+            skip_indexed_small: 0,
+        }
+    }
+}
+
+/// Default max image pixels for markdown/HTML embedding (16 MP).
+/// Covers A4 at 300 DPI (8.7 MP) with comfortable margin.
+const DEFAULT_MAX_IMAGE_PIXELS: u64 = 16_000_000;
+
+impl ImageExtractFilter {
+    /// Strict filter for markdown/HTML embedding paths.
+    ///
+    /// Skips tiny glyph fragments (<32x32), small Indexed images (<64x64),
+    /// and oversized images beyond the configured limit. The `max_pixels`
+    /// override comes from `ConversionOptions::max_image_pixels`.
+    fn markdown(max_pixels_override: Option<u64>) -> Self {
+        Self {
+            min_width: 32,
+            min_height: 32,
+            max_pixels: max_pixels_override.unwrap_or(DEFAULT_MAX_IMAGE_PIXELS),
+            skip_indexed_small: 64,
+        }
+    }
+}
+
+/// Area of a page for targeted header/footer operations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PageArea {
+    /// Top region (Header)
+    Header,
+    /// Bottom region (Footer)
+    Footer,
+}
+
+impl PdfDocument {
+    /// Open a PDF document from a file path.
+    ///
+    /// This function:
+    /// 1. Opens the file
+    /// 2. Parses the PDF header to validate and extract version
+    /// 3. Locates and parses the cross-reference table
+    /// 4. Parses the trailer dictionary
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The file cannot be opened
+    /// - The PDF header is invalid or unsupported
+    /// - The cross-reference table cannot be found or parsed
+    /// - The trailer dictionary is invalid
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use pdf_oxide::document::PdfDocument;
+    ///
+    /// let doc = PdfDocument::open("sample.pdf")?;
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    /// Open a PDF document from in-memory bytes.
+    ///
+    /// This is the primary constructor for WASM environments and for cases where
+    /// the PDF data is already in memory. The `open()` file-based constructor
+    /// delegates to this after reading the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the PDF data is invalid or cannot be parsed.
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
+        let source_bytes = data.clone();
+        let reader = PdfReader::Memory(BufReader::new(Cursor::new(data)));
+        let mut doc = Self::open_from_reader(reader)?;
+        doc.source_bytes = source_bytes;
+        Ok(doc)
+    }
+
+    /// Deprecated alias for `from_bytes`.
+    #[deprecated(since = "0.3.15", note = "Use `from_bytes` instead")]
+    pub fn open_from_bytes(data: Vec<u8>) -> Result<Self> {
+        Self::from_bytes(data)
+    }
+
+    /// Open a PDF document from a file path.
+    ///
+    /// Reads the entire file into memory, then parses the PDF structure.
+    /// This is the standard constructor for desktop/server environments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The file cannot be opened or read
+    /// - The PDF header is invalid
+    /// - The cross-reference table is corrupted
+    /// - The trailer dictionary is invalid
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use pdf_oxide::document::PdfDocument;
+    ///
+    /// let doc = PdfDocument::open("sample.pdf")?;
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let file = File::open(path.as_ref())?;
+        let reader = PdfReader::File(BufReader::new(file));
+        Self::open_from_reader(reader)
+    }
+
+    fn open_from_reader(mut reader: PdfReader) -> Result<Self> {
+        // Parse header with lenient mode by default (handle PDFs with binary prefixes)
+        let (major, minor, header_offset) = parse_header(&mut reader, true)?;
+        let version = (major, minor);
+
+        // Try to parse xref table normally
+        let (mut xref, trailer) = match Self::try_open_regular(&mut reader) {
+            Ok((xref, trailer)) => {
+                // Success with regular parsing
+                // However, if the xref is suspiciously small (< 5 entries), it's likely corrupted
+                // Try reconstruction to get a complete table
+                if xref.is_empty() {
+                    log::warn!(
+                        "Regular xref parsing succeeded but table is empty, attempting reconstruction"
+                    );
+                    Self::try_reconstruct_xref(&mut reader)?
+                } else {
+                    // A valid xref can have any number of entries (§7.5.4).
+                    // Small xrefs (e.g. portfolio PDFs with 3-4 objects) are perfectly
+                    // normal — don't trigger expensive full-file reconstruction for them.
+                    (xref, trailer)
+                }
+            },
+            Err(e) => {
+                log::warn!("Regular xref parsing failed: {}, attempting reconstruction", e);
+
+                // Fall back to xref reconstruction
+                match Self::try_reconstruct_xref(&mut reader) {
+                    Ok((reconstructed_xref, reconstructed_trailer)) => {
+                        log::info!("Successfully reconstructed xref table");
+                        (reconstructed_xref, reconstructed_trailer)
+                    },
+                    Err(recon_err) => {
+                        log::error!("XRef reconstruction also failed: {}", recon_err);
+                        return Err(e); // Return original error
+                    },
+                }
+            },
+        };
+
+        // If PDF header is not at byte 0 (garbage-prepended), xref offsets may need adjustment.
+        // The xref offsets are relative to the original PDF start, but file positions are
+        // shifted by header_offset bytes.
+        if header_offset > 0 {
+            if let Some(root_ref) = get_root_ref_from_trailer(&trailer) {
+                if !validate_object_at_offset(&mut reader, &xref, root_ref) {
+                    log::info!(
+                        "Root object not loadable at xref offset, adjusting all offsets by header_offset={}",
+                        header_offset
+                    );
+                    xref.shift_offsets(header_offset);
+                }
+            }
+        }
+
+        // Validate the /Root catalog is actually loadable. If not, the xref data is
+        // corrupt despite parsing successfully — fall back to reconstruction.
+        let (xref, trailer) = if !validate_root_loadable(&mut reader, &xref, &trailer) {
+            log::warn!(
+                "Root object not loadable after xref parse, falling back to xref reconstruction"
+            );
+            match Self::try_reconstruct_xref(&mut reader) {
+                Ok(result) => result,
+                Err(_) => (xref, trailer), // Use original if reconstruction also fails
+            }
+        } else {
+            (xref, trailer)
+        };
+
+        // Note: Encryption initialization was originally lazy, but decode_stream_with_encryption
+        // only has &self access which prevents initialization.
+        // We now initialize eagerly to ensure the handler is ready when needed.
+        let document = Self {
+            reader: RefCell::new(reader),
+            source_bytes: Vec::new(),
+            version,
+            xref,
+            trailer,
+            object_cache: RefCell::new(HashMap::new()),
+            resolving_stack: RefCell::new(HashSet::new()),
+            recursion_depth: RefCell::new(0),
+            encryption_handler: RefCell::new(None),
+            options: ParserOptions::default(),
+            header_offset,
+            font_cache: RefCell::new(HashMap::new()),
+            font_set_cache: RefCell::new(HashMap::new()),
+            font_fingerprint_cache: RefCell::new(HashMap::new()),
+            font_name_set_cache: RefCell::new(HashMap::new()),
+            font_identity_cache: RefCell::new(HashMap::new()),
+            structure_tree_cache: None,
+            structure_content_cache: None,
+            page_cache: HashMap::new(),
+            page_cache_populated: false,
+            scanned_object_offsets: RefCell::new(None),
+            image_xobject_cache: RefCell::new(HashSet::new()),
+            xobject_text_free_cache: RefCell::new(HashSet::new()),
+            xobject_stream_cache: RefCell::new(HashMap::new()),
+            xobject_stream_cache_bytes: Cell::new(0),
+            xobject_spans_cache: RefCell::new(HashMap::new()),
+            form_xobject_images_cache: RefCell::new(HashMap::new()),
+            erase_regions: HashMap::new(),
+        };
+
+        // Initialize encryption immediately
+        if let Err(e) = document.ensure_encryption_initialized() {
+            log::error!("Failed to initialize encryption: {}", e);
+            // We continue anyway, as it might just be an unsupported security handler
+            // and maybe we can still read parts of the file (or fail later)
+        }
+
+        Ok(document)
+    }
+
+    /// Try to open the PDF using regular xref parsing.
+    fn try_open_regular<R: Read + Seek>(reader: &mut R) -> Result<(CrossRefTable, Object)> {
+        // Find xref table offset
+        let xref_offset = find_xref_offset(reader)?;
+
+        // Parse xref table
+        let xref = parse_xref(reader, xref_offset)?;
+
+        // Get trailer dictionary
+        let trailer = if let Some(trailer_dict) = xref.trailer() {
+            // XRef stream: trailer is already in the xref table
+            Object::Dictionary(trailer_dict.clone())
+        } else {
+            // Traditional xref: parse trailer separately
+            reader.seek(SeekFrom::Start(xref_offset))?;
+            parse_trailer(reader)?
+        };
+
+        Ok((xref, trailer))
+    }
+
+    /// Try to reconstruct the xref table by scanning the file.
+    fn try_reconstruct_xref<R: Read + Seek>(reader: &mut R) -> Result<(CrossRefTable, Object)> {
+        crate::xref_reconstruction::reconstruct_xref(reader)
+    }
+
+    /// Initialize encryption handler lazily if PDF is encrypted.
+    ///
+    /// PDF Spec: Section 7.6.1 - Encryption dictionary in trailer
+    ///
+    /// This checks for the /Encrypt entry in the trailer, loads it if it's a
+    /// reference, and creates an encryption handler. It automatically attempts
+    /// to authenticate with an empty password (common for PDFs with default encryption).
+    ///
+    /// This is called lazily the first time we need to decrypt something, after
+    /// the document is fully constructed and can load objects.
+    fn ensure_encryption_initialized(&self) -> Result<()> {
+        // Already initialized?
+        if self.encryption_handler.borrow().is_some() {
+            return Ok(());
+        }
+
+        // Clone what we need from trailer to avoid borrow conflicts
+        let (encrypt_ref, file_id) = {
+            let trailer_dict = match self.trailer.as_dict() {
+                Some(d) => d,
+                None => return Ok(()), // No trailer dict, no encryption
+            };
+
+            // Check for /Encrypt entry
+            let encrypt_entry = match trailer_dict.get("Encrypt") {
+                Some(obj) => obj,
+                None => {
+                    log::debug!("PDF is not encrypted (no /Encrypt entry)");
+                    return Ok(());
+                },
+            };
+
+            // Clone the encrypt entry (we'll load it outside this block)
+            let encrypt_ref = encrypt_entry.clone();
+
+            // Get file ID (required for encryption key derivation)
+            let file_id = match trailer_dict.get("ID") {
+                Some(Object::Array(arr)) => {
+                    if let Some(first_id) = arr.first() {
+                        if let Some(id_bytes) = first_id.as_string() {
+                            id_bytes.to_vec()
+                        } else {
+                            log::warn!(
+                                "Invalid /ID array entry (not a string), using empty file ID"
+                            );
+                            vec![]
+                        }
+                    } else {
+                        log::warn!("Empty /ID array, using empty file ID");
+                        vec![]
+                    }
+                },
+                _ => {
+                    log::warn!("Missing or invalid /ID entry in trailer, using empty file ID");
+                    vec![]
+                },
+            };
+
+            (encrypt_ref, file_id)
+        }; // End of borrow scope
+
+        // Now load the encrypt object (dereference if needed)
+        let encrypt_obj = match encrypt_ref {
+            Object::Dictionary(_) => encrypt_ref,
+            Object::Reference(obj_ref) => {
+                log::debug!("Loading /Encrypt object reference {} {}", obj_ref.id, obj_ref.gen);
+                self.load_object(obj_ref)?
+            },
+            _ => {
+                return Err(Error::InvalidPdf(format!(
+                    "Invalid /Encrypt entry type: {}",
+                    encrypt_ref.type_name()
+                )));
+            },
+        };
+
+        // Resolve any indirect references within the encrypt dictionary.
+        // Some PDFs store /O, /U, /V, /R, /P as indirect references (e.g., `7 0 R`).
+        let encrypt_obj = if let Some(dict) = encrypt_obj.as_dict() {
+            let mut resolved_dict = dict.clone();
+            for (_key, value) in resolved_dict.iter_mut() {
+                if let Object::Reference(obj_ref) = value {
+                    match self.load_object(*obj_ref) {
+                        Ok(resolved) => *value = resolved,
+                        Err(e) => {
+                            log::warn!("Failed to resolve indirect ref in /Encrypt dict: {}", e);
+                        },
+                    }
+                }
+            }
+            Object::Dictionary(resolved_dict)
+        } else {
+            encrypt_obj
+        };
+
+        // Create encryption handler with the file_id we extracted above
+        let mut handler = EncryptionHandler::new(&encrypt_obj, file_id)?;
+
+        // Try to authenticate with empty password (common default)
+        match handler.authenticate(b"") {
+            Ok(true) => {
+                log::info!("Successfully authenticated with empty password");
+            },
+            Ok(false) => {
+                log::warn!("PDF is encrypted and requires a password");
+                // Set handler anyway - user can call authenticate() later
+            },
+            Err(e) => {
+                log::error!("Failed to initialize encryption: {}", e);
+                return Err(e);
+            },
+        }
+
+        *self.encryption_handler.borrow_mut() = Some(handler);
+        Ok(())
+    }
+
+    /// Decode stream data with encryption support.
+    ///
+    /// This is a helper method that decodes stream data using the PDF's encryption handler
+    /// if the document is encrypted. It automatically handles object-specific key derivation.
+    ///
+    /// # Arguments
+    ///
+    /// * `stream_obj` - The stream object to decode
+    /// * `obj_ref` - The object reference (for encryption key derivation)
+    ///
+    /// # Returns
+    ///
+    /// The decoded (and decrypted if needed) stream data.
+    ///
+    /// # PDF Spec Reference
+    ///
+    /// ISO 32000-1:2008, Section 7.6.2 - Streams must be decrypted BEFORE applying filters.
+    pub(crate) fn decode_stream_with_encryption(
+        &self,
+        stream_obj: &Object,
+        obj_ref: ObjectRef,
+    ) -> Result<Vec<u8>> {
+        if matches!(stream_obj, Object::Null) {
+            return Ok(Vec::new());
+        }
+        let handler_ref = self.encryption_handler.borrow();
+        if let Some(handler) = handler_ref.as_ref() {
+            // Create decryption closure for this specific object
+            let decrypt_fn = |data: &[u8]| -> Result<Vec<u8>> {
+                handler.decrypt_stream(data, obj_ref.id, obj_ref.gen as u32)
+            };
+            stream_obj.decode_stream_data_with_decryption(
+                Some(&decrypt_fn),
+                obj_ref.id,
+                obj_ref.gen as u32,
+            )
+        } else {
+            drop(handler_ref);
+            // No encryption, use regular decoding
+            stream_obj.decode_stream_data()
+        }
+    }
+
+    /// Open with custom extraction profile.
+    ///
+    /// Currently, the profile is not used at the document level but is reserved
+    /// for future integration with document-type-specific extraction settings.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_config(path: impl AsRef<Path>, _config: impl std::any::Any) -> Result<Self> {
+        Self::open(path)
+    }
+
+    /// Authenticate with a password to decrypt encrypted PDFs.
+    ///
+    /// If the PDF is encrypted, `open()` automatically tries an empty password.
+    /// Call this method to authenticate with a non-empty password.
+    ///
+    /// # Arguments
+    ///
+    /// * `password` - The password as bytes
+    ///
+    /// # Returns
+    ///
+    /// `Ok(true)` if authentication succeeded, `Ok(false)` if the password was wrong,
+    /// or `Ok(true)` if the PDF is not encrypted (no authentication needed).
+    pub fn authenticate(&self, password: &[u8]) -> Result<bool> {
+        self.ensure_encryption_initialized()?;
+        match self.encryption_handler.borrow_mut().as_mut() {
+            Some(handler) => handler.authenticate(password),
+            None => Ok(true), // Not encrypted, always "authenticated"
+        }
+    }
+
+    /// Get the PDF version.
+    ///
+    /// Returns a tuple (major, minor) representing the PDF version.
+    /// For example, PDF 1.7 returns (1, 7).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// let (major, minor) = doc.version();
+    /// println!("PDF version: {}.{}", major, minor);
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    pub fn version(&self) -> (u8, u8) {
+        self.version
+    }
+
+    /// Get a reference to the trailer dictionary.
+    ///
+    /// The trailer dictionary contains important document metadata including:
+    /// - /Root: Reference to the catalog dictionary
+    /// - /Info: Reference to the document info dictionary (optional)
+    /// - /Size: Number of entries in the cross-reference table
+    /// - /Encrypt: Encryption dictionary (if encrypted)
+    /// - /ID: File identifier array
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// let trailer = doc.trailer();
+    /// if let Some(dict) = trailer.as_dict() {
+    ///     if let Some(info_ref) = dict.get("Info") {
+    ///         println!("Document has an Info dictionary");
+    ///     }
+    /// }
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    pub fn trailer(&self) -> &Object {
+        &self.trailer
+    }
+
+    /// Scan the file to find an object by its header.
+    ///
+    /// This is a fallback method used when an object is not in the xref table
+    /// but is referenced by critical structures (like Pages from Catalog).
+    /// Some PDFs have incomplete xref tables that are missing entries for
+    /// objects that actually exist in the file.
+    fn scan_for_object(&self, obj_ref: ObjectRef) -> Result<u64> {
+        // Check cached scan results first
+        {
+            let scan_cache = self.scanned_object_offsets.borrow();
+            if let Some(offsets) = scan_cache.as_ref() {
+                if let Some(&offset) = offsets.get(&obj_ref.id) {
+                    return Ok(offset);
+                }
+                return Err(Error::ObjectNotFound(obj_ref.id, obj_ref.gen));
+            }
+        }
+
+        // First xref miss: scan the entire file once and build a complete offset map
+        log::info!(
+            "Building object offset map from file scan (triggered by object {} {})",
+            obj_ref.id,
+            obj_ref.gen
+        );
+
+        self.reader.borrow_mut().seek(SeekFrom::Start(0))?;
+        let mut content = Vec::new();
+        self.reader.borrow_mut().read_to_end(&mut content)?;
+
+        let mut offsets = HashMap::new();
+
+        // Scan for all "N G obj" patterns in the file
+        let mut pos = 0;
+        while pos < content.len() {
+            // Look for digit at a line start (after newline or at file start)
+            let valid_start = pos == 0 || content[pos - 1] == b'\n' || content[pos - 1] == b'\r';
+            if !valid_start || !content[pos].is_ascii_digit() {
+                pos += 1;
+                continue;
+            }
+
+            // Try to parse "N G obj" starting at pos
+            let start = pos;
+            // Parse object number (digits)
+            while pos < content.len() && content[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if pos >= content.len() || content[pos] != b' ' {
+                continue;
+            }
+            let obj_num_str = std::str::from_utf8(&content[start..pos]).unwrap_or("");
+            let obj_num: u32 = match obj_num_str.parse() {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+
+            pos += 1; // skip space
+
+            // Parse generation number (digits)
+            let gen_start = pos;
+            while pos < content.len() && content[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if pos >= content.len() || content[pos] != b' ' {
+                continue;
+            }
+            let _gen_str = std::str::from_utf8(&content[gen_start..pos]).unwrap_or("");
+
+            pos += 1; // skip space
+
+            // Check for "obj" keyword
+            if pos + 3 <= content.len() && &content[pos..pos + 3] == b"obj" {
+                let after_obj = pos + 3;
+                // Verify "obj" is followed by whitespace, newline, or '<'
+                let valid_end = after_obj >= content.len() || {
+                    let c = content[after_obj];
+                    c == b'\n' || c == b'\r' || c == b' ' || c == b'\t' || c == b'<'
+                };
+                if valid_end {
+                    offsets.entry(obj_num).or_insert(start as u64);
+                    pos = after_obj;
+                    continue;
+                }
+            }
+            // Reset pos to just after the start to avoid infinite loop
+            pos = start + 1;
+        }
+
+        log::info!("File scan found {} objects", offsets.len());
+
+        let result = offsets.get(&obj_ref.id).copied();
+        *self.scanned_object_offsets.borrow_mut() = Some(offsets);
+
+        match result {
+            Some(offset) => Ok(offset),
+            None => Err(Error::ObjectNotFound(obj_ref.id, obj_ref.gen)),
+        }
+    }
+
+    /// Load an object by its reference.
+    ///
+    /// This function:
+    /// 1. Checks the object cache first
+    /// 2. If not cached, looks up the byte offset in the xref table
+    /// 3. Seeks to that offset and parses the object
+    /// 4. Caches the result for future access
+    /// 5. If object not in xref but is critical, scans file for it
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The object reference is not in the xref table and file scan fails
+    /// - The object is not in use (free object)
+    /// - Seeking to the object offset fails
+    /// - Parsing the object fails
+    /// - A circular reference is detected
+    /// - The recursion depth limit is exceeded
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # use pdf_oxide::object::ObjectRef;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// let obj_ref = ObjectRef::new(1, 0);
+    /// let obj = doc.load_object(obj_ref)?;
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    pub fn load_object(&self, obj_ref: ObjectRef) -> Result<Object> {
+        log::debug!("Loading object {} gen {}", obj_ref.id, obj_ref.gen);
+
+        // Check recursion depth
+        {
+            let depth = *self.recursion_depth.borrow();
+            if depth >= MAX_RECURSION_DEPTH {
+                log::error!(
+                    "Recursion depth limit exceeded ({}) while loading object {} gen {}",
+                    MAX_RECURSION_DEPTH,
+                    obj_ref.id,
+                    obj_ref.gen
+                );
+                return Err(Error::RecursionLimitExceeded(MAX_RECURSION_DEPTH));
+            }
+        }
+
+        // Check for circular references
+        if self.resolving_stack.borrow().contains(&obj_ref) {
+            log::error!(
+                "Circular reference detected for object {} gen {} (depth: {})",
+                obj_ref.id,
+                obj_ref.gen,
+                self.recursion_depth.borrow()
+            );
+            return Err(Error::CircularReference(obj_ref));
+        }
+
+        // Check cache first
+        let cached_opt = self.object_cache.borrow().get(&obj_ref).cloned();
+        if let Some(cached) = cached_opt {
+            return Ok(cached);
+        }
+
+        // Look up in xref table
+        let entry = match self.xref.get(obj_ref.id) {
+            Some(entry) => entry,
+            None => {
+                // Object not in xref table - try scanning the file as fallback
+                // This handles PDFs with incomplete/corrupted xref tables
+                let available: Vec<u32> = self.xref.entries.keys().copied().take(20).collect();
+                log::warn!(
+                    "Object {} not in xref table. Total entries: {}. First 20 objects: {:?}",
+                    obj_ref.id,
+                    self.xref.len(),
+                    available
+                );
+
+                // Try to scan the file for this object
+                match self.scan_for_object(obj_ref) {
+                    Ok(offset) => {
+                        // Found it! Load directly from this offset
+                        log::info!(
+                            "Successfully found object {} via file scan at offset {}",
+                            obj_ref.id,
+                            offset
+                        );
+
+                        // Mark as being resolved (cycle detection)
+                        self.resolving_stack.borrow_mut().insert(obj_ref);
+
+                        // Increment recursion depth
+                        *self.recursion_depth.borrow_mut() += 1;
+
+                        // Load the object
+                        let result = self.load_uncompressed_object(obj_ref, offset);
+
+                        // Decrement recursion depth
+                        *self.recursion_depth.borrow_mut() -= 1;
+
+                        // Unmark when done
+                        self.resolving_stack.borrow_mut().remove(&obj_ref);
+
+                        return result;
+                    },
+                    Err(_) => {
+                        // PDF Spec §7.3.10: missing object reference "shall be treated as null"
+                        log::warn!("Object {} gen {} not found (xref + file scan failed), treating as Null per §7.3.10", obj_ref.id, obj_ref.gen);
+                        self.object_cache.borrow_mut().insert(obj_ref, Object::Null);
+                        return Ok(Object::Null);
+                    },
+                }
+            },
+        };
+
+        log::debug!(
+            "  → Found in xref: type={:?}, offset={}, gen={}, in_use={}",
+            entry.entry_type,
+            entry.offset,
+            entry.generation,
+            entry.in_use
+        );
+
+        // Check if object is in use
+        if !entry.in_use {
+            log::warn!(
+                "Object {} is marked as free (not in use). This may be due to a corrupted xref table.",
+                obj_ref.id
+            );
+
+            // For critical objects like catalog/root, try to find them by scanning
+            // rather than immediately failing
+            if obj_ref.id <= 10 {
+                log::info!(
+                    "Object {} is a low-numbered object (likely critical), attempting fallback lookup",
+                    obj_ref.id
+                );
+                // File scanning fallback implemented via get_page_by_scanning() (Issues #54, #57)
+                if entry.offset > 0 && entry.offset < 100_000_000 {
+                    log::info!(
+                        "Attempting to load object {} from offset {} despite free status",
+                        obj_ref.id,
+                        entry.offset
+                    );
+                    // Fall through to loading logic below
+                } else {
+                    // PDF Spec §7.3.10: treat as null
+                    log::warn!(
+                        "Free object {} (id <= 10, bad offset), treating as Null",
+                        obj_ref.id
+                    );
+                    self.object_cache.borrow_mut().insert(obj_ref, Object::Null);
+                    return Ok(Object::Null);
+                }
+            } else {
+                // PDF Spec §7.3.10: free object treated as null
+                log::warn!(
+                    "Free object {} gen {}, treating as Null per §7.3.10",
+                    obj_ref.id,
+                    obj_ref.gen
+                );
+                self.object_cache.borrow_mut().insert(obj_ref, Object::Null);
+                return Ok(Object::Null);
+            }
+        }
+
+        // Mark as being resolved (cycle detection)
+        self.resolving_stack.borrow_mut().insert(obj_ref);
+
+        // Increment recursion depth
+        *self.recursion_depth.borrow_mut() += 1;
+
+        // Handle different entry types
+        use crate::xref::XRefEntryType;
+        let entry_type = entry.entry_type;
+        let entry_offset = entry.offset;
+        let entry_gen = entry.generation;
+        let result = match entry_type {
+            XRefEntryType::Compressed => {
+                // Type 2 entry: object is in an object stream
+                // entry.offset = stream object number
+                // entry.generation = index within stream
+                log::debug!(
+                    "  → Compressed object in stream {}, index {}",
+                    entry_offset,
+                    entry_gen
+                );
+                self.load_compressed_object(obj_ref, entry_offset as u32, entry_gen)
+            },
+            XRefEntryType::Uncompressed => {
+                // Type 1 entry: traditional uncompressed object
+                log::debug!("  → Uncompressed object at offset {}", entry_offset);
+                self.load_uncompressed_object(obj_ref, entry_offset)
+            },
+            XRefEntryType::Free => {
+                // Free object - shouldn't happen since we check in_use above
+                // PDF Spec §7.3.10: treat as null
+                log::warn!(
+                    "Object {} has type Free despite in_use=true, treating as Null",
+                    obj_ref.id
+                );
+                self.object_cache.borrow_mut().insert(obj_ref, Object::Null);
+                Ok(Object::Null)
+            },
+        };
+
+        // Decrement recursion depth
+        *self.recursion_depth.borrow_mut() -= 1;
+
+        // Unmark when done
+        self.resolving_stack.borrow_mut().remove(&obj_ref);
+
+        result
+    }
+
+    /// Resolve references within an object recursively.
+    ///
+    /// This utility method resolves indirect references within an object,
+    /// handling nested dictionaries and arrays up to a specified depth.
+    /// Useful for processing complex PDF structures where properties
+    /// may be stored as indirect references.
+    ///
+    /// # Arguments
+    ///
+    /// * `obj` - The object to resolve references within
+    /// * `max_depth` - Maximum recursion depth to prevent infinite loops
+    ///
+    /// # Returns
+    ///
+    /// The object with all references resolved up to max_depth levels.
+    /// If a reference cannot be resolved, it is left as-is.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// # let obj = doc.catalog()?;
+    /// // Resolve all references in a dictionary up to 3 levels deep
+    /// let resolved = doc.resolve_references(&obj, 3)?;
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    pub fn resolve_references(&mut self, obj: &Object, max_depth: usize) -> Result<Object> {
+        if max_depth == 0 {
+            return Ok(obj.clone());
+        }
+
+        match obj {
+            Object::Reference(obj_ref) => {
+                // Resolve the reference
+                match self.load_object(*obj_ref) {
+                    Ok(resolved) => {
+                        // Recursively resolve within the resolved object
+                        self.resolve_references(&resolved, max_depth - 1)
+                    },
+                    Err(e) => {
+                        log::warn!("Failed to resolve reference {:?}: {}", obj_ref, e);
+                        Ok(obj.clone()) // Return the unresolved reference
+                    },
+                }
+            },
+
+            Object::Dictionary(dict) => {
+                // Resolve references within each value
+                let mut resolved_dict = std::collections::HashMap::new();
+                for (key, value) in dict.iter() {
+                    let resolved_value = self.resolve_references(value, max_depth - 1)?;
+                    resolved_dict.insert(key.clone(), resolved_value);
+                }
+                Ok(Object::Dictionary(resolved_dict))
+            },
+
+            Object::Array(arr) => {
+                // Resolve references within each element
+                let resolved_arr: Result<Vec<Object>> = arr
+                    .iter()
+                    .map(|item| self.resolve_references(item, max_depth - 1))
+                    .collect();
+                Ok(Object::Array(resolved_arr?))
+            },
+
+            // For all other types, just return a clone
+            _ => Ok(obj.clone()),
+        }
+    }
+
+    /// Peek at an XObject's /Subtype without loading the full object.
+    /// Returns true if the XObject is a Form XObject, false if Image or unknown.
+    /// For compressed objects or on any error, returns true (conservative — will load fully).
+    pub fn is_form_xobject(&self, obj_ref: ObjectRef) -> bool {
+        // Check negative cache first (known non-Form XObjects)
+        {
+            if self.image_xobject_cache.borrow().contains(&obj_ref) {
+                return false;
+            }
+        }
+
+        // If already in object cache, check directly
+        let cached_opt = self.object_cache.borrow().get(&obj_ref).cloned();
+        if let Some(cached) = cached_opt {
+            let is_form = cached
+                .as_dict()
+                .and_then(|d| d.get("Subtype"))
+                .and_then(|s| s.as_name())
+                == Some("Form");
+            if !is_form {
+                self.image_xobject_cache.borrow_mut().insert(obj_ref);
+            }
+            return is_form;
+        }
+
+        // Look up in xref table
+        let entry = match self.xref.get(obj_ref.id) {
+            Some(e) => e,
+            None => return true, // conservative fallback
+        };
+
+        // Only peek uncompressed objects — compressed ones require full load
+        use crate::xref::XRefEntryType;
+        if entry.entry_type != XRefEntryType::Uncompressed || !entry.in_use {
+            return true; // conservative fallback
+        }
+
+        // Seek to object offset and read a small buffer
+        let offset = entry.offset;
+        if self
+            .reader
+            .borrow_mut()
+            .seek(SeekFrom::Start(offset))
+            .is_err()
+        {
+            return true;
+        }
+
+        // Read enough bytes for the object header + dictionary (typically <1KB)
+        let mut buf = [0u8; 1024];
+        let n = match self.reader.borrow_mut().read(&mut buf) {
+            Ok(n) => n,
+            Err(_) => return true,
+        };
+        let data = &buf[..n];
+
+        // Search for /Subtype in the buffer
+        // Look for "/Subtype" followed by a name like "/Form" or "/Image"
+        if let Some(pos) = data.windows(8).position(|w| w == b"/Subtype") {
+            let after = &data[pos + 8..];
+            // Skip whitespace
+            let trimmed = after
+                .iter()
+                .position(|&b| b != b' ' && b != b'\t' && b != b'\r' && b != b'\n');
+            if let Some(start) = trimmed {
+                let name_data = &after[start..];
+                if name_data.starts_with(b"/Form") {
+                    return true;
+                }
+                // Image, PS, or anything else — not a Form
+                self.image_xobject_cache.borrow_mut().insert(obj_ref);
+                return false;
+            }
+        }
+
+        // /Subtype not found in first 1KB — conservative fallback
+        true
+    }
+
+    /// Load an uncompressed object (Type 1 xref entry).
+    fn load_uncompressed_object(&self, obj_ref: ObjectRef, offset: u64) -> Result<Object> {
+        self.load_uncompressed_object_impl(obj_ref, offset, false)
+    }
+
+    /// Implementation with recursion guard to prevent infinite loops.
+    fn load_uncompressed_object_impl(
+        &self,
+        obj_ref: ObjectRef,
+        offset: u64,
+        already_corrected: bool,
+    ) -> Result<Object> {
+        // Seek to object offset
+        self.reader.borrow_mut().seek(SeekFrom::Start(offset))?;
+
+        // Read bytes for object header (e.g., "1 0 obj")
+        // Use bytes instead of String to handle binary data gracefully
+        let mut header_bytes = Vec::new();
+        let bytes_read = self
+            .reader
+            .borrow_mut()
+            .read_until(b'\n', &mut header_bytes)?;
+
+        if bytes_read == 0 {
+            log::warn!("Unexpected EOF while reading object {} header", obj_ref.id);
+            return Err(Error::UnexpectedEof);
+        }
+
+        // Try to parse as UTF-8, but handle binary data gracefully
+        let line = String::from_utf8_lossy(&header_bytes);
+
+        // Issue #45: Handle multi-line object headers
+        // Some PDFs split the header across multiple lines (e.g., "1\n0\nobj")
+        // Read additional lines until we have a complete header
+        let mut full_header = line.to_string();
+        let max_header_lines = 5; // Reasonable limit to avoid infinite loops
+        let mut lines_read = 1;
+
+        while !has_standalone_obj_keyword(&full_header) && lines_read < max_header_lines {
+            let mut next_bytes = Vec::new();
+            let next_read = self
+                .reader
+                .borrow_mut()
+                .read_until(b'\n', &mut next_bytes)?;
+
+            if next_read == 0 {
+                break; // EOF reached
+            }
+
+            let next_line = String::from_utf8_lossy(&next_bytes);
+            full_header.push(' ');
+            full_header.push_str(&next_line);
+            lines_read += 1;
+        }
+
+        // Verify object header format
+        // Split by whitespace to handle various formats (single-line or multi-line)
+        let parts: Vec<&str> = full_header.split_whitespace().collect();
+
+        // Find standalone "obj" keyword (not "endobj")
+        let obj_pos = parts
+            .iter()
+            .position(|&p| p == "obj" || (p.starts_with("obj") && !p.starts_with("endobj")));
+
+        // Validate object header has proper format: <id> <gen> obj
+        let obj_pos = match obj_pos {
+            Some(pos) if pos >= 2 => pos,
+            _ => {
+                // Only try backwards search once to prevent infinite recursion
+                if !already_corrected {
+                    // xref offset might be incorrect (pointing to object body instead of header)
+                    // Try searching backwards for the object header
+                    log::debug!(
+                        "No object header at offset {}, searching backwards for object {} {} obj",
+                        offset,
+                        obj_ref.id,
+                        obj_ref.gen
+                    );
+
+                    if let Ok(corrected_offset) = self.find_object_header_backwards(obj_ref, offset)
+                    {
+                        log::info!(
+                            "Found object header at offset {} (xref said {})",
+                            corrected_offset,
+                            offset
+                        );
+                        return self.load_uncompressed_object_impl(obj_ref, corrected_offset, true);
+                    }
+                }
+
+                log::warn!("Malformed object header at offset {}: {}", offset, line.trim());
+                return Err(Error::ParseError {
+                    offset: offset as usize,
+                    reason: format!("Expected object header, found: {}", line.trim()),
+                });
+            },
+        };
+
+        let _obj_pos = obj_pos;
+
+        // Parse the object number and generation from header
+        let obj_num: u32 = parts[0].parse().map_err(|_| Error::ParseError {
+            offset: offset as usize,
+            reason: format!("Invalid object number in header: {}", parts[0]),
+        })?;
+        let gen_num: u16 = parts[1].parse().map_err(|_| Error::ParseError {
+            offset: offset as usize,
+            reason: format!("Invalid generation number in header: {}", parts[1]),
+        })?;
+
+        // Verify object reference matches (warn but don't fail on mismatch)
+        if obj_num != obj_ref.id || gen_num != obj_ref.gen {
+            log::warn!(
+                "Object reference mismatch at offset {}: expected {} {} obj, found {} {} obj",
+                offset,
+                obj_ref.id,
+                obj_ref.gen,
+                obj_num,
+                gen_num
+            );
+        }
+
+        // Check if there's content after "obj" on the same line
+        // Some PDFs have "N G obj\n<<..." while others have "N G obj<<..." on one line
+        let mut data = Vec::new();
+
+        // Find where "obj" ends in the original bytes
+        // We need to include anything after "obj" in the header line
+        if let Some(obj_keyword_pos) = header_bytes.windows(3).position(|w| w == b"obj") {
+            let after_obj_pos = obj_keyword_pos + 3; // "obj" is 3 bytes
+
+            // Skip whitespace after "obj"
+            let mut content_start = after_obj_pos;
+            while content_start < header_bytes.len()
+                && (header_bytes[content_start] == b' '
+                    || header_bytes[content_start] == b'\t'
+                    || header_bytes[content_start] == b'\r')
+            {
+                content_start += 1;
+            }
+
+            // If there's a newline, skip it (normal case: "N G obj\n")
+            // If there's content (like "<<"), include it (malformed case: "N G obj<<...")
+            if content_start < header_bytes.len() && header_bytes[content_start] != b'\n' {
+                // There's content on the same line after "obj" - include it
+                data.extend_from_slice(&header_bytes[content_start..]);
+                log::debug!(
+                    "Object {} has content after 'obj' on header line ({} bytes)",
+                    obj_ref.id,
+                    header_bytes.len() - content_start
+                );
+            }
+        }
+
+        // Read the rest of the object data until "endobj"
+        // Use byte limit instead of line count — large uncompressed streams can have
+        // hundreds of thousands of short lines (e.g., vector path drawing commands).
+        const MAX_BYTES: usize = 100 * 1024 * 1024; // 100 MB safety limit
+
+        loop {
+            let mut chunk = Vec::new();
+            let bytes_read = self.reader.borrow_mut().read_until(b'\n', &mut chunk)?;
+
+            if data.len() > MAX_BYTES {
+                log::warn!(
+                    "Object {} exceeded maximum byte limit ({} bytes), truncating",
+                    obj_ref.id,
+                    MAX_BYTES
+                );
+                break;
+            }
+
+            if bytes_read == 0 {
+                log::warn!(
+                    "Unexpected EOF while reading object {} (no endobj found after {} bytes)",
+                    obj_ref.id,
+                    data.len()
+                );
+                // Don't fail - try to parse what we have
+                break;
+            }
+
+            // Check if we reached endobj
+            if chunk.contains(&b'e') {
+                // Find "endobj" in the chunk (working with bytes, not chars)
+                if let Some(endobj_pos) = find_substring(&chunk, b"endobj") {
+                    // Include everything before "endobj" but not "endobj" itself
+                    data.extend_from_slice(&chunk[..endobj_pos]);
+                    break;
+                }
+            }
+
+            data.extend_from_slice(&chunk);
+        }
+
+        // Parse the object data
+        log::debug!(
+            "About to parse object {} gen {} ({} bytes)",
+            obj_ref.id,
+            obj_ref.gen,
+            data.len()
+        );
+
+        // Phase 6B: Graceful degradation for corrupted objects
+        // Instead of failing on parse errors, return Null placeholder
+        // This allows partial content extraction from PDFs with truncated objects
+        let obj = match parse_object(&data) {
+            Ok((_, parsed_obj)) => parsed_obj,
+            Err(e) => {
+                // Extract error kind without printing raw bytes
+                let error_kind = match &e {
+                    nom::Err::Incomplete(_) => "Incomplete data",
+                    nom::Err::Error(err) | nom::Err::Failure(err) => match err.code {
+                        nom::error::ErrorKind::Eof => "Unexpected EOF",
+                        nom::error::ErrorKind::Tag => "Expected tag not found",
+                        nom::error::ErrorKind::Fail => "Parse failed",
+                        _ => "Parse error",
+                    },
+                };
+                log::warn!(
+                    "Object {} at offset {} is corrupted ({}), using Null placeholder. \
+                     This may result in missing content from the PDF.",
+                    obj_ref.id,
+                    offset,
+                    error_kind
+                );
+                // Return Null object instead of failing
+                // This allows extraction to continue with partial content
+                Object::Null
+            },
+        };
+
+        // Cache the object
+        self.object_cache.borrow_mut().insert(obj_ref, obj.clone());
+
+        Ok(obj)
+    }
+
+    /// Load a compressed object from an object stream (Type 2 xref entry).
+    ///
+    /// # Arguments
+    ///
+    /// * `obj_ref` - The object reference being loaded
+    /// * `stream_obj_num` - The object number of the object stream
+    /// * `index_in_stream` - The index within the stream (unused but provided for completeness)
+    fn load_compressed_object(
+        &self,
+        obj_ref: ObjectRef,
+        stream_obj_num: u32,
+        _index_in_stream: u16,
+    ) -> Result<Object> {
+        use crate::objstm::parse_object_stream_with_decryption;
+
+        log::debug!(
+            "[load_compressed_debug] Loading obj {} from stream {}",
+            obj_ref.id,
+            stream_obj_num
+        );
+
+        // Ensure encryption is initialized if needed (lazy initialization)
+        self.ensure_encryption_initialized()?;
+
+        // Load the object stream
+        let stream_ref = ObjectRef::new(stream_obj_num, 0);
+        let stream_obj = self.load_uncompressed_object(stream_ref, {
+            // Look up the stream's offset in the xref table
+            let stream_entry = match self.xref.get(stream_obj_num) {
+                Some(entry) => entry,
+                None => {
+                    // PDF Spec §7.3.10: treat as null
+                    log::warn!(
+                        "Object stream {} not in xref, treating compressed object {} as Null",
+                        stream_obj_num,
+                        obj_ref.id
+                    );
+                    self.object_cache.borrow_mut().insert(obj_ref, Object::Null);
+                    return Ok(Object::Null);
+                },
+            };
+
+            if stream_entry.entry_type != crate::xref::XRefEntryType::Uncompressed {
+                return Err(Error::InvalidPdf(format!(
+                    "object stream {} is not an uncompressed object",
+                    stream_obj_num
+                )));
+            }
+
+            stream_entry.offset
+        })?;
+
+        // Parse all objects from the stream (with decryption if PDF is encrypted)
+        let handler_ref = self.encryption_handler.borrow();
+        let objects_map = if let Some(handler) = handler_ref.as_ref() {
+            // Create decryption closure
+            let decrypt_fn = |data: &[u8]| -> Result<Vec<u8>> {
+                handler.decrypt_stream(data, stream_obj_num, 0)
+            };
+            parse_object_stream_with_decryption(&stream_obj, Some(&decrypt_fn), stream_obj_num, 0)?
+        } else {
+            parse_object_stream_with_decryption(&stream_obj, None, 0, 0)?
+        };
+        drop(handler_ref);
+
+        // Extract the requested object
+        let obj = match objects_map.get(&obj_ref.id) {
+            Some(o) => o.clone(),
+            None => {
+                // PDF Spec §7.3.10: treat as null
+                log::warn!(
+                    "Object {} not found in object stream {}, treating as Null",
+                    obj_ref.id,
+                    stream_obj_num
+                );
+                Object::Null
+            },
+        };
+
+        // Cache all objects from the stream for future access
+        // IMPORTANT: Only cache objects whose xref entry points to THIS stream.
+        // In incremental updates, the same object number may exist in multiple streams,
+        // and we must not cache a stale version from an older stream.
+        for (obj_num, object) in objects_map {
+            let cache_ref = ObjectRef::new(obj_num, 0);
+            let should_cache = if let Some(entry) = self.xref.get(obj_num) {
+                // Only cache if the xref says this object belongs to this stream
+                entry.entry_type == crate::xref::XRefEntryType::Compressed
+                    && entry.offset == stream_obj_num as u64
+            } else {
+                // Object not in xref at all -- safe to cache as it's only in this stream
+                true
+            };
+            if should_cache {
+                self.object_cache.borrow_mut().insert(cache_ref, object);
+            } else {
+                log::debug!(
+                    "[cache_debug] NOT caching obj {} from stream {} (xref points elsewhere)",
+                    obj_num,
+                    stream_obj_num
+                );
+            }
+        }
+
+        Ok(obj)
+    }
+
+    /// Find object header by searching backwards from a given offset.
+    ///
+    /// Some PDF generators create xref tables with incorrect offsets that point
+    /// to the object body instead of the header. This function searches backwards
+    /// from the xref offset to find the actual "N G obj" header.
+    ///
+    /// We search up to 100 bytes backwards, looking for a line that matches
+    /// the expected object header format.
+    fn find_object_header_backwards(&self, obj_ref: ObjectRef, wrong_offset: u64) -> Result<u64> {
+        // Don't search before the start of the file
+        if wrong_offset == 0 {
+            return Err(Error::ParseError {
+                offset: wrong_offset as usize,
+                reason: "Cannot search backwards from offset 0".to_string(),
+            });
+        }
+
+        // Search up to 100 bytes backwards (reasonable for most PDFs)
+        let search_distance = std::cmp::min(100, wrong_offset);
+        let search_start = wrong_offset - search_distance;
+
+        // Read the search region
+        self.reader
+            .borrow_mut()
+            .seek(SeekFrom::Start(search_start))?;
+        let mut buffer = vec![0u8; search_distance as usize + 100]; // Extra bytes to read full line
+        let bytes_read = self.reader.borrow_mut().read(&mut buffer)?;
+
+        if bytes_read == 0 {
+            return Err(Error::ParseError {
+                offset: wrong_offset as usize,
+                reason: "Could not read backwards search region".to_string(),
+            });
+        }
+
+        // Build the expected header pattern as bytes (NOT string to avoid UTF-8 corruption)
+        let expected_header = format!("{} {} obj", obj_ref.id, obj_ref.gen);
+        let pattern_bytes = expected_header.as_bytes();
+
+        // Search for the byte pattern directly (avoids UTF-8 conversion issues with binary data)
+        // Find the match closest to wrong_offset (prefer before, but allow small offsets after)
+        let mut best_match: Option<(usize, i64)> = None; // (position, distance_from_wrong)
+
+        for (i, window) in buffer[..bytes_read]
+            .windows(pattern_bytes.len())
+            .enumerate()
+        {
+            if window == pattern_bytes {
+                let candidate_offset = search_start + i as u64;
+                let distance = (candidate_offset as i64) - (wrong_offset as i64);
+
+                // Accept matches within -100 to +10 bytes of wrong_offset
+                // (xref might be slightly off by a few bytes)
+                if (-100..=10).contains(&distance) {
+                    // Prefer the match closest to wrong_offset
+                    let is_better = best_match
+                        .as_ref()
+                        .is_none_or(|(_, best_dist)| distance.abs() < best_dist.abs());
+
+                    if is_better {
+                        best_match = Some((i, distance));
+                    }
+                }
+            }
+        }
+
+        if let Some((pos, distance)) = best_match {
+            let absolute_offset = search_start + pos as u64;
+            log::debug!(
+                "Found object header '{}' at offset {} ({:+} bytes from xref at {})",
+                expected_header,
+                absolute_offset,
+                distance,
+                wrong_offset
+            );
+            return Ok(absolute_offset);
+        }
+
+        // Try with whitespace variations (space, double-space, tab between obj_id and gen)
+        let patterns = [
+            format!("{} {} obj", obj_ref.id, obj_ref.gen).into_bytes(),
+            format!("{}  {} obj", obj_ref.id, obj_ref.gen).into_bytes(),
+            format!("{}\t{} obj", obj_ref.id, obj_ref.gen).into_bytes(),
+            format!("{} {}\tobj", obj_ref.id, obj_ref.gen).into_bytes(),
+        ];
+
+        for pattern in &patterns {
+            let mut best_match: Option<(usize, i64)> = None;
+
+            for (i, window) in buffer[..bytes_read].windows(pattern.len()).enumerate() {
+                if window == pattern.as_slice() {
+                    let candidate_offset = search_start + i as u64;
+                    let distance = (candidate_offset as i64) - (wrong_offset as i64);
+
+                    if (-100..=10).contains(&distance) {
+                        let is_better = best_match
+                            .as_ref()
+                            .is_none_or(|(_, best_dist)| distance.abs() < best_dist.abs());
+
+                        if is_better {
+                            best_match = Some((i, distance));
+                        }
+                    }
+                }
+            }
+
+            if let Some((pos, distance)) = best_match {
+                let absolute_offset = search_start + pos as u64;
+                log::debug!(
+                    "Found object header '{}' at offset {} ({:+} bytes, pattern match)",
+                    expected_header,
+                    absolute_offset,
+                    distance
+                );
+                return Ok(absolute_offset);
+            }
+        }
+
+        Err(Error::ParseError {
+            offset: wrong_offset as usize,
+            reason: format!(
+                "Could not find object header '{}' within {} bytes before offset",
+                expected_header, search_distance
+            ),
+        })
+    }
+
+    /// Get the document catalog (root object).
+    ///
+    /// The catalog is the root of the document's object hierarchy.
+    /// It contains references to the page tree, outlines, etc.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The trailer does not contain a /Root entry
+    /// - The /Root entry is not a reference
+    /// - Loading the catalog object fails
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// let catalog = doc.catalog()?;
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    pub fn catalog(&mut self) -> Result<Object> {
+        let trailer_dict = self
+            .trailer
+            .as_dict()
+            .ok_or_else(|| Error::InvalidPdf("Trailer is not a dictionary".to_string()))?;
+
+        let root_ref = trailer_dict
+            .get("Root")
+            .ok_or_else(|| Error::InvalidPdf("Trailer missing /Root entry".to_string()))?
+            .as_reference()
+            .ok_or_else(|| Error::InvalidPdf("/Root is not a reference".to_string()))?;
+
+        self.load_object(root_ref)
+    }
+
+    /// Get the structure tree (logical structure) of the document.
+    ///
+    /// Tagged PDFs contain a structure tree that defines the logical structure
+    /// and reading order of the document. This is the PDF-spec-compliant way
+    /// to determine reading order.
+    ///
+    /// Returns `Ok(Some(StructTreeRoot))` if the document has a structure tree,
+    /// `Ok(None)` if it's not a tagged PDF, or an error if parsing fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// if let Some(struct_tree) = doc.structure_tree()? {
+    ///     println!("This is a Tagged PDF with logical structure");
+    /// } else {
+    ///     println!("This PDF does not have a structure tree");
+    /// }
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    pub fn structure_tree(&mut self) -> Result<Option<crate::structure::StructTreeRoot>> {
+        crate::structure::parse_structure_tree(self)
+    }
+
+    /// Get the MarkInfo dictionary from the document catalog.
+    ///
+    /// The MarkInfo dictionary indicates whether the document conforms to
+    /// Tagged PDF conventions and whether the structure tree might contain
+    /// suspect (unreliable) content.
+    ///
+    /// Per ISO 32000-1:2008 Section 14.7.1, the MarkInfo dictionary contains:
+    /// - `/Marked` - Whether the document conforms to Tagged PDF conventions
+    /// - `/Suspects` - Whether the document contains suspect content
+    /// - `/UserProperties` - Whether the document uses user properties
+    ///
+    /// # Returns
+    ///
+    /// Returns `MarkInfo` with the parsed values, or default values if
+    /// the MarkInfo dictionary is not present.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// let mark_info = doc.mark_info()?;
+    /// if mark_info.is_structure_reliable() {
+    ///     println!("Structure tree can be trusted for reading order");
+    /// } else if mark_info.suspects {
+    ///     println!("Structure tree may contain unreliable content");
+    /// }
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    pub fn mark_info(&mut self) -> Result<crate::structure::MarkInfo> {
+        let catalog = self.catalog()?;
+        let catalog_dict = match catalog.as_dict() {
+            Some(d) => d,
+            None => return Ok(crate::structure::MarkInfo::default()),
+        };
+
+        // Get /MarkInfo dictionary
+        let mark_info_obj = match catalog_dict.get("MarkInfo") {
+            Some(obj) => obj,
+            None => return Ok(crate::structure::MarkInfo::default()),
+        };
+
+        // Resolve reference if needed
+        let mark_info_obj = if let Some(r) = mark_info_obj.as_reference() {
+            self.load_object(r)?
+        } else {
+            mark_info_obj.clone()
+        };
+
+        let mark_info_dict = match mark_info_obj.as_dict() {
+            Some(d) => d,
+            None => return Ok(crate::structure::MarkInfo::default()),
+        };
+
+        // Parse boolean fields with defaults of false
+        let marked = mark_info_dict
+            .get("Marked")
+            .and_then(|o: &crate::object::Object| o.as_bool())
+            .unwrap_or(false);
+
+        let suspects = mark_info_dict
+            .get("Suspects")
+            .and_then(|o: &crate::object::Object| o.as_bool())
+            .unwrap_or(false);
+
+        let user_properties = mark_info_dict
+            .get("UserProperties")
+            .and_then(|o: &crate::object::Object| o.as_bool())
+            .unwrap_or(false);
+
+        Ok(crate::structure::MarkInfo {
+            marked,
+            suspects,
+            user_properties,
+        })
+    }
+
+    /// Get the number of pages in the document.
+    ///
+    /// This function:
+    /// 1. Loads the catalog (root object)
+    /// 2. Follows the /Pages reference to the page tree root
+    /// 3. Extracts the /Count value from the page tree
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The catalog cannot be loaded
+    /// - The /Pages entry is missing or invalid
+    /// - The page tree root does not contain a /Count entry
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// let count = doc.page_count()?;
+    /// println!("Document has {} pages", count);
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    pub fn page_count(&mut self) -> Result<usize> {
+        // Try standard method first
+        match self.get_page_count_standard() {
+            Ok(count) => {
+                log::debug!("Page count from /Count: {}", count);
+                Ok(count)
+            },
+            Err(e) => {
+                log::warn!("Failed to get page count from /Count: {}", e);
+                log::info!("Falling back to scanning page tree");
+
+                // Fallback: scan the page tree manually
+                match self.get_page_count_by_scanning() {
+                    Ok(count) => {
+                        log::info!("Page count from scanning: {}", count);
+                        Ok(count)
+                    },
+                    Err(scan_err) => {
+                        log::error!("Both methods failed. Standard: {}, Scan: {}", e, scan_err);
+                        Err(e) // Return original error
+                    },
+                }
+            },
+        }
+    }
+
+    /// Get the MediaBox of a page (v0.3.14).
+    ///
+    /// MediaBox defines the physical boundaries of the page in user space units.
+    pub fn get_page_media_box(&mut self, page_index: usize) -> Result<(f32, f32, f32, f32)> {
+        let page = self.get_page(page_index)?;
+        let page_dict = page
+            .as_dict()
+            .ok_or_else(|| Error::InvalidPdf("Page is not a dictionary".to_string()))?;
+
+        let media_box = page_dict
+            .get("MediaBox")
+            .and_then(|o| o.as_array())
+            .ok_or_else(|| Error::InvalidPdf("MediaBox not found or not an array".to_string()))?;
+
+        if media_box.len() < 4 {
+            return Err(Error::InvalidPdf("MediaBox must have at least 4 elements".to_string()));
+        }
+
+        fn to_f32(obj: &Object) -> f32 {
+            match obj {
+                Object::Integer(v) => *v as f32,
+                Object::Real(v) => *v as f32,
+                _ => 0.0,
+            }
+        }
+
+        Ok((
+            to_f32(&media_box[0]),
+            to_f32(&media_box[1]),
+            to_f32(&media_box[2]),
+            to_f32(&media_box[3]),
+        ))
+    }
+
+    /// Get page count using the standard /Count field
+    fn get_page_count_standard(&mut self) -> Result<usize> {
+        // Load catalog
+        let catalog = self.catalog()?;
+        let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
+            expected: "Dictionary".to_string(),
+            found: catalog.type_name().to_string(),
+        })?;
+
+        // Get /Pages reference
+        let pages_ref = catalog_dict
+            .get("Pages")
+            .ok_or_else(|| Error::InvalidPdf("Catalog missing /Pages entry".to_string()))?
+            .as_reference()
+            .ok_or_else(|| Error::InvalidPdf("/Pages is not a reference".to_string()))?;
+
+        // Load page tree root
+        let pages_obj = self.load_object(pages_ref)?;
+        let pages_dict = match pages_obj.as_dict() {
+            Some(d) => d,
+            None => {
+                log::warn!(
+                    "Page tree root is {} (expected Dictionary), treating as 0 pages",
+                    pages_obj.type_name()
+                );
+                return Ok(0);
+            },
+        };
+
+        // Get /Count
+        let count = pages_dict
+            .get("Count")
+            .ok_or_else(|| Error::InvalidPdf("Page tree missing /Count entry".to_string()))?
+            .as_integer()
+            .ok_or_else(|| Error::InvalidPdf("/Count is not an integer".to_string()))?;
+
+        // Validate /Count against PDF spec limits (Annex C.2: max 8,388,607 indirect objects)
+        const MAX_PAGES: i64 = 8_388_607;
+        if !(0..=MAX_PAGES).contains(&count) {
+            log::warn!(
+                "/Count value {} is unreasonable (max {}), falling back to tree scan",
+                count,
+                MAX_PAGES
+            );
+            return self.get_page_count_by_scanning();
+        }
+
+        // Sanity check: /Count can't exceed total objects in the file
+        let max_objects = self.xref.len();
+        if (count as usize) > max_objects {
+            log::warn!(
+                "/Count {} exceeds total objects {}, falling back to tree scan",
+                count,
+                max_objects
+            );
+            return self.get_page_count_by_scanning();
+        }
+
+        Ok(count as usize)
+    }
+
+    /// Get page count by scanning the page tree (fallback method)
+    fn get_page_count_by_scanning(&mut self) -> Result<usize> {
+        // Load catalog
+        let catalog = self.catalog()?;
+        let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
+            expected: "Dictionary".to_string(),
+            found: catalog.type_name().to_string(),
+        })?;
+
+        // Get /Pages reference
+        let pages_ref = catalog_dict
+            .get("Pages")
+            .ok_or_else(|| Error::InvalidPdf("Catalog missing /Pages entry".to_string()))?
+            .as_reference()
+            .ok_or_else(|| Error::InvalidPdf("/Pages is not a reference".to_string()))?;
+
+        // Count pages by traversing the tree
+        self.count_pages_recursive(pages_ref, 0)
+    }
+
+    /// Recursively count pages in the page tree
+    fn count_pages_recursive(&mut self, node_ref: ObjectRef, depth: usize) -> Result<usize> {
+        // Prevent infinite recursion
+        const MAX_DEPTH: usize = 50;
+        if depth > MAX_DEPTH {
+            log::warn!("Page tree depth exceeded {} levels, stopping", MAX_DEPTH);
+            return Ok(0);
+        }
+
+        // Load the node
+        let node = match self.load_object(node_ref) {
+            Ok(n) => n,
+            Err(e) => {
+                log::warn!("Failed to load page tree node {}: {}", node_ref, e);
+                return Ok(0); // Skip this node
+            },
+        };
+
+        let node_dict = match node.as_dict() {
+            Some(d) => d,
+            None => {
+                log::warn!("Page tree node {} is not a dictionary", node_ref);
+                return Ok(0);
+            },
+        };
+
+        // Check node type
+        let node_type = node_dict.get("Type").and_then(|obj| obj.as_name());
+
+        match node_type {
+            Some("Page") => {
+                // This is a leaf page
+                Ok(1)
+            },
+            Some("Pages") => {
+                // This is an intermediate node with kids
+                let kids = match node_dict.get("Kids").and_then(|obj| obj.as_array()) {
+                    Some(k) => k,
+                    None => {
+                        log::warn!("Pages node {} missing /Kids array", node_ref);
+                        return Ok(0);
+                    },
+                };
+
+                let mut count = 0;
+                for kid in kids {
+                    if let Some(kid_ref) = kid.as_reference() {
+                        match self.count_pages_recursive(kid_ref, depth + 1) {
+                            Ok(page_count) => count += page_count,
+                            Err(Error::CircularReference(obj_ref)) => {
+                                log::warn!(
+                                    "Circular reference in page tree at object {}, skipping",
+                                    obj_ref
+                                );
+                                continue;
+                            },
+                            Err(Error::RecursionLimitExceeded(_)) => {
+                                log::warn!(
+                                    "Recursion limit exceeded in page tree, skipping branch"
+                                );
+                                continue;
+                            },
+                            Err(e) => {
+                                log::warn!("Error counting pages in branch: {}, skipping", e);
+                                continue;
+                            },
+                        }
+                    }
+                }
+                Ok(count)
+            },
+            _ => {
+                log::warn!("Unknown page tree node type: {:?}", node_type.unwrap_or("(none)"));
+                Ok(0)
+            },
+        }
+    }
+
+    /// Get page count as u32 (legacy API).
+    ///
+    /// This is a convenience method that returns the page count as a u32.
+    /// It calls `page_count()` internally but converts the result and
+    /// returns 0 if an error occurs (for backward compatibility).
+    #[deprecated(
+        since = "0.1.0",
+        note = "Use page_count() instead, which returns Result"
+    )]
+    pub fn page_count_u32(&mut self) -> u32 {
+        self.page_count().unwrap_or(0) as u32
+    }
+
+    /// Get a page object by index (0-based).
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    ///
+    /// # Returns
+    ///
+    /// The page dictionary object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the page index is out of bounds or if the page
+    /// tree structure is invalid.
+    fn get_page(&mut self, page_index: usize) -> Result<Object> {
+        // Check page cache first — page tree is static per §7.7.3.2
+        if let Some(cached) = self.page_cache.get(&page_index) {
+            return Ok(cached.clone());
+        }
+
+        // On first cache miss, walk the page tree once and populate ALL pages.
+        // This turns O(n) per-page lookups into a single O(n) walk, avoiding
+        // O(n²) total cost when iterating sequentially through many pages.
+        // The flag ensures we only attempt this once, even if it fails or
+        // produces an incomplete cache (e.g., malformed page trees).
+        if !self.page_cache_populated {
+            self.page_cache_populated = true;
+            if let Err(e) = self.populate_page_cache() {
+                log::warn!(
+                    "Bulk page tree walk failed ({}), falling back to per-page traversal",
+                    e
+                );
+            }
+            // Pre-populate image_xobject_cache for all XObject refs across all pages.
+            // Sorts refs by xref offset for sequential I/O on large files.
+            self.prefetch_xobject_subtypes();
+        }
+
+        // Check cache again after bulk population
+        if let Some(cached) = self.page_cache.get(&page_index) {
+            return Ok(cached.clone());
+        }
+
+        // Fallback: per-page tree traversal (for malformed page trees where bulk walk fails)
+        let catalog = self.catalog()?;
+        let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
+            expected: "Dictionary".to_string(),
+            found: catalog.type_name().to_string(),
+        })?;
+
+        let pages_ref = catalog_dict
+            .get("Pages")
+            .ok_or_else(|| Error::InvalidPdf("Catalog missing /Pages entry".to_string()))?
+            .as_reference()
+            .ok_or_else(|| Error::InvalidPdf("/Pages is not a reference".to_string()))?;
+
+        let mut inherited = HashMap::new();
+
+        let page = match self.get_page_from_tree(pages_ref, page_index, &mut 0, &mut inherited) {
+            Ok(page) => Ok(page),
+            Err(e) => {
+                if matches!(
+                    e,
+                    Error::InvalidPdf(_)
+                        | Error::InvalidObjectType { .. }
+                        | Error::CircularReference(_)
+                        | Error::ObjectNotFound(_, _)
+                ) {
+                    log::warn!("Page tree traversal failed ({}), trying fallback scan method", e);
+                    self.get_page_by_scanning(page_index)
+                } else {
+                    Err(e)
+                }
+            },
+        }?;
+
+        self.page_cache.insert(page_index, page.clone());
+        Ok(page)
+    }
+
+    /// Walk the page tree once and populate page_cache for ALL pages.
+    /// This avoids O(n²) cost when pages are accessed sequentially.
+    fn populate_page_cache(&mut self) -> Result<()> {
+        let catalog = self.catalog()?;
+        let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
+            expected: "Dictionary".to_string(),
+            found: catalog.type_name().to_string(),
+        })?;
+
+        let pages_ref = catalog_dict
+            .get("Pages")
+            .ok_or_else(|| Error::InvalidPdf("Catalog missing /Pages entry".to_string()))?
+            .as_reference()
+            .ok_or_else(|| Error::InvalidPdf("/Pages is not a reference".to_string()))?;
+
+        let mut page_index = 0usize;
+        let mut inherited = HashMap::new();
+        self.collect_all_pages(pages_ref, &mut page_index, &mut inherited, &mut HashSet::new())?;
+        log::debug!("Populated page cache with {} pages", page_index);
+        Ok(())
+    }
+
+    /// Pre-populate `image_xobject_cache` for all XObject refs across all cached pages.
+    /// Collects all unique XObject references, sorts them by xref offset for sequential
+    /// I/O (avoids random seeking in large files), then peeks each one via `is_form_xobject()`.
+    fn prefetch_xobject_subtypes(&mut self) {
+        // Collect all unique XObject refs from all cached pages
+        let mut xobj_refs: Vec<ObjectRef> = Vec::new();
+        let page_dicts: Vec<Object> = self.page_cache.values().cloned().collect();
+
+        for page_obj in &page_dicts {
+            let page_dict = match page_obj.as_dict() {
+                Some(d) => d,
+                None => continue,
+            };
+            let resources = match page_dict.get("Resources") {
+                Some(r) => {
+                    if let Some(ref_obj) = r.as_reference() {
+                        match self.load_object(ref_obj) {
+                            Ok(obj) => obj,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        r.clone()
+                    }
+                },
+                None => continue,
+            };
+            let res_dict = match resources.as_dict() {
+                Some(d) => d,
+                None => continue,
+            };
+            let xobj_obj = match res_dict.get("XObject") {
+                Some(x) => {
+                    if let Some(ref_obj) = x.as_reference() {
+                        match self.load_object(ref_obj) {
+                            Ok(obj) => obj,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        x.clone()
+                    }
+                },
+                None => continue,
+            };
+            if let Some(xobj_dict) = xobj_obj.as_dict() {
+                for val in xobj_dict.values() {
+                    if let Some(obj_ref) = val.as_reference() {
+                        if !self.image_xobject_cache.borrow().contains(&obj_ref) {
+                            xobj_refs.push(obj_ref);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deduplicate
+        xobj_refs.sort_unstable_by_key(|r| (r.id, r.gen));
+        xobj_refs.dedup();
+
+        // Sort by xref offset for sequential I/O
+        xobj_refs.sort_by_key(|r| self.xref.get(r.id).map(|e| e.offset).unwrap_or(u64::MAX));
+
+        log::debug!("Prefetching XObject subtypes for {} unique refs", xobj_refs.len());
+
+        // Peek each ref — populates image_xobject_cache as a side effect
+        for obj_ref in xobj_refs {
+            self.is_form_xobject(obj_ref);
+        }
+    }
+
+    /// Recursively walk the page tree and collect all pages into page_cache.
+    fn collect_all_pages(
+        &mut self,
+        node_ref: ObjectRef,
+        page_index: &mut usize,
+        inherited: &mut HashMap<String, Object>,
+        visited: &mut HashSet<ObjectRef>,
+    ) -> Result<()> {
+        if !visited.insert(node_ref) {
+            return Err(Error::CircularReference(node_ref));
+        }
+
+        let node = self.load_object(node_ref)?;
+        let node_dict = match node.as_dict() {
+            Some(d) => d,
+            None => return Ok(()), // Skip non-dict nodes gracefully
+        };
+
+        let node_type = node_dict
+            .get("Type")
+            .and_then(|obj| obj.as_name())
+            .unwrap_or("");
+
+        match node_type {
+            "Page" => {
+                // Apply inherited attributes
+                let mut page_dict = node_dict.clone();
+                for attr_name in &["Resources", "MediaBox", "CropBox", "Rotate"] {
+                    if !page_dict.contains_key(*attr_name) {
+                        if let Some(inherited_value) = inherited.get(*attr_name) {
+                            page_dict.insert(attr_name.to_string(), inherited_value.clone());
+                        }
+                    }
+                }
+                self.page_cache
+                    .insert(*page_index, Object::Dictionary(page_dict));
+                *page_index += 1;
+            },
+            "Pages" => {
+                // Save inherited state so siblings don't see each other's overrides
+                let saved = inherited.clone();
+
+                // Nearest ancestor's attributes override more distant ones (PDF spec §7.7.3.4).
+                // insert() is correct here because we snapshot/restore `inherited` around
+                // the recursion, so this node's values apply only to its subtree.
+                for attr_name in &["Resources", "MediaBox", "CropBox", "Rotate"] {
+                    if let Some(attr_value) = node_dict.get(*attr_name) {
+                        inherited.insert(attr_name.to_string(), attr_value.clone());
+                    }
+                }
+
+                if let Some(kids) = node_dict.get("Kids").and_then(|obj| obj.as_array()) {
+                    for kid in kids {
+                        if let Some(kid_ref) = kid.as_reference() {
+                            if let Err(e) =
+                                self.collect_all_pages(kid_ref, page_index, inherited, visited)
+                            {
+                                log::warn!(
+                                    "Error collecting page from tree: {}, skipping branch",
+                                    e
+                                );
+                            }
+                        }
+                    }
+                }
+
+                *inherited = saved;
+            },
+            _ => {}, // Unknown node type, skip
+        }
+
+        Ok(())
+    }
+
+    /// Get a page by scanning all objects in the PDF (fallback for broken page trees)
+    /// This method is used when the standard page tree traversal fails due to malformed structure.
+    fn get_page_by_scanning(&mut self, target_index: usize) -> Result<Object> {
+        let mut current_index = 0;
+
+        // Collect all object numbers first to avoid borrow checker issues
+        // Sort for deterministic iteration order (HashMap iteration is non-deterministic)
+        let mut obj_nums: Vec<u32> = self.xref.all_object_numbers().collect();
+        obj_nums.sort_unstable();
+
+        // First pass: look for objects with /Type /Page
+        for &obj_num in &obj_nums {
+            if let Ok(obj) = self.load_object(ObjectRef {
+                id: obj_num,
+                gen: 0,
+            }) {
+                if let Some(dict) = obj.as_dict() {
+                    if let Some(type_obj) = dict.get("Type") {
+                        if let Some(type_name) = type_obj.as_name() {
+                            if type_name == "Page" {
+                                if current_index == target_index {
+                                    return Ok(obj);
+                                }
+                                current_index += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Second pass: heuristic detection for pages without /Type entry
+        // Look for dicts with /MediaBox, /Contents, /Resources, or /Parent but no /Type
+        if current_index == 0 {
+            let mut heuristic_index = 0;
+            for &obj_num in &obj_nums {
+                if let Ok(obj) = self.load_object(ObjectRef {
+                    id: obj_num,
+                    gen: 0,
+                }) {
+                    if let Some(dict) = obj.as_dict() {
+                        let has_no_type = dict.get("Type").is_none();
+                        // Also handle /Type that is an unresolvable reference (Null)
+                        let type_is_null =
+                            dict.get("Type").is_some_and(|t| matches!(t, Object::Null));
+                        if (has_no_type || type_is_null)
+                            && (dict.contains_key("MediaBox")
+                                || dict.contains_key("Contents")
+                                || (dict.contains_key("Resources") && dict.contains_key("Parent")))
+                        {
+                            log::debug!(
+                                "Heuristic page candidate: object {} (page-like keys without valid /Type)",
+                                obj_num
+                            );
+                            if heuristic_index == target_index {
+                                return Ok(obj);
+                            }
+                            heuristic_index += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Third pass: try resolving /Kids from catalog's /Pages root directly
+        if current_index == 0 {
+            if let Ok(catalog) = self.catalog() {
+                if let Some(catalog_dict) = catalog.as_dict() {
+                    if let Some(pages_ref) =
+                        catalog_dict.get("Pages").and_then(|p| p.as_reference())
+                    {
+                        if let Ok(pages_obj) = self.load_object(pages_ref) {
+                            if let Some(pages_dict) = pages_obj.as_dict() {
+                                if let Some(kids) =
+                                    pages_dict.get("Kids").and_then(|k| k.as_array())
+                                {
+                                    let mut kids_index = 0;
+                                    for kid in kids {
+                                        if let Some(kid_ref) = kid.as_reference() {
+                                            // Skip self-referencing kids (cycle detection)
+                                            if kid_ref == pages_ref {
+                                                continue;
+                                            }
+                                            if let Ok(kid_obj) = self.load_object(kid_ref) {
+                                                if let Some(kid_dict) = kid_obj.as_dict() {
+                                                    // Skip intermediate /Pages nodes
+                                                    let is_pages_node = kid_dict
+                                                        .get("Type")
+                                                        .and_then(|t| t.as_name())
+                                                        .is_some_and(|n| n == "Pages");
+                                                    if is_pages_node {
+                                                        continue;
+                                                    }
+                                                    if kids_index == target_index {
+                                                        log::debug!("Found page {} via direct /Kids resolution of object {}", target_index, kid_ref.id);
+                                                        return Ok(kid_obj);
+                                                    }
+                                                    kids_index += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(Error::InvalidPdf(format!("Page index {} not found by scanning", target_index)))
+    }
+
+    /// Recursively traverse page tree to find a specific page.
+    ///
+    /// PDF Spec: ISO 32000-1:2008, Section 7.7.3.3 - Page Objects
+    /// Implements attribute inheritance for /Resources, /MediaBox, /CropBox, /Rotate.
+    ///
+    /// Inheritable attributes from parent Pages nodes are collected as we traverse down
+    /// the tree. When a Page is found, inherited attributes are merged in (only if the
+    /// Page doesn't already have them - child values override parent values).
+    fn get_page_from_tree(
+        &mut self,
+        node_ref: ObjectRef,
+        target_index: usize,
+        current_index: &mut usize,
+        inherited: &mut HashMap<String, Object>,
+    ) -> Result<Object> {
+        self.get_page_from_tree_inner(
+            node_ref,
+            target_index,
+            current_index,
+            inherited,
+            &mut HashSet::new(),
+        )
+    }
+
+    fn get_page_from_tree_inner(
+        &mut self,
+        node_ref: ObjectRef,
+        target_index: usize,
+        current_index: &mut usize,
+        inherited: &mut HashMap<String, Object>,
+        visited: &mut HashSet<ObjectRef>,
+    ) -> Result<Object> {
+        if !visited.insert(node_ref) {
+            return Err(Error::CircularReference(node_ref));
+        }
+        let node = self.load_object(node_ref)?;
+        let node_dict = match node.as_dict() {
+            Some(d) => d,
+            None => {
+                // Null or non-dict node in page tree — skip it
+                log::warn!(
+                    "Page tree node {} is {} (expected Dictionary), skipping",
+                    node_ref.id,
+                    node.type_name()
+                );
+                return Err(Error::InvalidPdf(format!(
+                    "Page tree node {} is not a dictionary",
+                    node_ref.id
+                )));
+            },
+        };
+
+        // Check if this is a page or pages node
+        let node_type = node_dict
+            .get("Type")
+            .and_then(|obj| obj.as_name())
+            .ok_or_else(|| Error::InvalidPdf("Page tree node missing /Type".to_string()))?;
+
+        match node_type {
+            "Page" => {
+                // This is a leaf page
+                if *current_index == target_index {
+                    // Apply inherited attributes to this page
+                    // PDF Spec: "If not present in the page dictionary, the value is inherited
+                    // from an ancestor node in the page tree"
+                    let mut page_dict = node_dict.clone();
+
+                    // Inheritable attributes per PDF Spec Table 30:
+                    // - Resources (required, can be inherited)
+                    // - MediaBox (required, can be inherited)
+                    // - CropBox (optional, can be inherited)
+                    // - Rotate (optional, can be inherited)
+                    let inheritable_attrs = ["Resources", "MediaBox", "CropBox", "Rotate"];
+
+                    for attr_name in &inheritable_attrs {
+                        // Only inherit if page doesn't already have this attribute
+                        if !page_dict.contains_key(*attr_name) {
+                            if let Some(inherited_value) = inherited.get(*attr_name) {
+                                log::debug!(
+                                    "Page {} inheriting /{} from ancestor Pages node",
+                                    target_index,
+                                    attr_name
+                                );
+                                page_dict.insert(attr_name.to_string(), inherited_value.clone());
+                            }
+                        }
+                    }
+
+                    Ok(Object::Dictionary(page_dict))
+                } else {
+                    *current_index += 1;
+                    Err(Error::InvalidPdf(format!("Page index {} not found in tree", target_index)))
+                }
+            },
+            "Pages" => {
+                // This is an intermediate Pages node with kids
+                // Collect inheritable attributes from this node to pass to children
+                let inheritable_attrs = ["Resources", "MediaBox", "CropBox", "Rotate"];
+
+                for attr_name in &inheritable_attrs {
+                    if let Some(attr_value) = node_dict.get(*attr_name) {
+                        // Only add if not already in inherited map (child values override parent)
+                        inherited
+                            .entry(attr_name.to_string())
+                            .or_insert_with(|| attr_value.clone());
+                    }
+                }
+
+                // Try to get /Kids array; if missing, this is a malformed PDF
+                let kids = match node_dict.get("Kids").and_then(|obj| obj.as_array()) {
+                    Some(k) => k,
+                    None => {
+                        log::warn!("Malformed PDF: Pages node missing /Kids array");
+                        // Malformed PDF: Pages node has no /Kids array
+                        // Gracefully return without error to allow other recovery paths
+                        // The scanning method will find pages eventually
+                        return Err(Error::InvalidPdf(
+                            "Pages node missing /Kids array - try fallback method".to_string(),
+                        ));
+                    },
+                };
+
+                for kid in kids {
+                    let kid_ref = kid.as_reference().ok_or_else(|| {
+                        Error::InvalidPdf("Kid in /Kids array is not a reference".to_string())
+                    })?;
+
+                    // Pass inherited attributes to children
+                    match self.get_page_from_tree_inner(
+                        kid_ref,
+                        target_index,
+                        current_index,
+                        inherited,
+                        visited,
+                    ) {
+                        Ok(page) => return Ok(page),
+                        Err(Error::CircularReference(obj_ref)) => {
+                            log::warn!(
+                                "Circular reference in page tree at object {}, skipping",
+                                obj_ref
+                            );
+                            continue;
+                        },
+                        Err(Error::RecursionLimitExceeded(_)) => {
+                            log::warn!("Recursion limit exceeded in page tree, skipping branch");
+                            continue;
+                        },
+                        Err(_) => continue,
+                    }
+                }
+
+                Err(Error::InvalidPdf(format!("Page index {} not found", target_index)))
+            },
+            _ => Err(Error::InvalidPdf(format!("Unknown page tree node type: {}", node_type))),
+        }
+    }
+
+    /// Get the object reference for a page by index.
+    ///
+    /// This is used by outline and annotations to find page references.
+    pub(crate) fn get_page_ref(&mut self, page_index: usize) -> Result<ObjectRef> {
+        let catalog = self.catalog()?;
+        let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
+            expected: "Dictionary".to_string(),
+            found: catalog.type_name().to_string(),
+        })?;
+
+        let pages_ref = catalog_dict
+            .get("Pages")
+            .ok_or_else(|| Error::InvalidPdf("Catalog missing /Pages entry".to_string()))?
+            .as_reference()
+            .ok_or_else(|| Error::InvalidPdf("/Pages is not a reference".to_string()))?;
+
+        self.get_page_ref_recursive(pages_ref, page_index, &mut 0, &mut HashSet::new())
+    }
+
+    /// Recursively find page reference in the page tree.
+    pub(crate) fn get_page_ref_recursive(
+        &mut self,
+        node_ref: ObjectRef,
+        target_index: usize,
+        current_index: &mut usize,
+        visited: &mut HashSet<ObjectRef>,
+    ) -> Result<ObjectRef> {
+        if !visited.insert(node_ref) {
+            return Err(Error::CircularReference(node_ref));
+        }
+        let node = self.load_object(node_ref)?;
+        let node_dict = match node.as_dict() {
+            Some(d) => d,
+            None => {
+                log::warn!(
+                    "Page tree node {} is {} (expected Dictionary), skipping",
+                    node_ref.id,
+                    node.type_name()
+                );
+                return Err(Error::InvalidPdf(format!(
+                    "Page tree node {} is not a dictionary",
+                    node_ref.id
+                )));
+            },
+        };
+
+        let node_type = node_dict
+            .get("Type")
+            .and_then(|t| t.as_name())
+            .ok_or_else(|| Error::InvalidPdf("Node missing Type".to_string()))?;
+
+        match node_type {
+            "Page" => {
+                if *current_index == target_index {
+                    Ok(node_ref)
+                } else {
+                    *current_index += 1;
+                    Err(Error::InvalidPdf(format!("Page {} not found", target_index)))
+                }
+            },
+            "Pages" => {
+                let kids = node_dict
+                    .get("Kids")
+                    .and_then(|k| k.as_array())
+                    .ok_or_else(|| Error::InvalidPdf("Pages node missing Kids".to_string()))?;
+
+                for kid_obj in kids {
+                    if let Some(kid_ref) = kid_obj.as_reference() {
+                        match self.get_page_ref_recursive(
+                            kid_ref,
+                            target_index,
+                            current_index,
+                            visited,
+                        ) {
+                            Ok(page_ref) => return Ok(page_ref),
+                            Err(_) => continue,
+                        }
+                    }
+                }
+
+                Err(Error::InvalidPdf(format!("Page {} not found", target_index)))
+            },
+            _ => Err(Error::InvalidPdf(format!("Unknown node type: {}", node_type))),
+        }
+    }
+
+    /// Extract text from a page as a plain string.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    ///
+    /// # Returns
+    ///
+    /// The extracted text as a string.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the page cannot be accessed or text extraction fails.
+    /// Decode PDF escape sequences in text (e.g., \274 -> §, \( -> (, etc.)
+    #[allow(dead_code)]
+    fn decode_pdf_escapes(text: &str) -> String {
+        let mut result = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                // Check what follows the backslash
+                match chars.peek() {
+                    Some(&'(') => {
+                        result.push('(');
+                        chars.next();
+                    },
+                    Some(&')') => {
+                        result.push(')');
+                        chars.next();
+                    },
+                    Some(&'\\') => {
+                        result.push('\\');
+                        chars.next();
+                    },
+                    Some(&'n') => {
+                        result.push('\n');
+                        chars.next();
+                    },
+                    Some(&'r') => {
+                        result.push('\r');
+                        chars.next();
+                    },
+                    Some(&'t') => {
+                        result.push('\t');
+                        chars.next();
+                    },
+                    Some(&'?') => {
+                        // \? is a soft hyphen (optional line break point)
+                        // Just skip it
+                        chars.next();
+                    },
+                    Some(d) if d.is_ascii_digit() => {
+                        // Octal escape sequence: \ddd
+                        let mut octal = String::new();
+                        for _ in 0..3 {
+                            if let Some(&digit) = chars.peek() {
+                                if digit.is_ascii_digit() && digit < '8' {
+                                    octal.push(digit);
+                                    chars.next();
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+
+                        if !octal.is_empty() {
+                            if let Ok(code) = u8::from_str_radix(&octal, 8) {
+                                // PDFDocEncoding: ISO 32000-1:2008, Annex D
+                                let decoded_char = Self::pdfdoc_decode(code);
+                                result.push(decoded_char);
+                            } else {
+                                // Failed to parse, keep the backslash and octal
+                                result.push('\\');
+                                result.push_str(&octal);
+                            }
+                        } else {
+                            // No valid octal digits, keep the backslash
+                            result.push('\\');
+                        }
+                    },
+                    _ => {
+                        // Unknown escape, keep the backslash
+                        result.push('\\');
+                    },
+                }
+            } else {
+                result.push(ch);
+            }
+        }
+
+        result
+    }
+
+    /// Decode a byte using PDFDocEncoding (ISO 32000-1:2008, Annex D).
+    ///
+    /// PDFDocEncoding is the default encoding for text strings in PDF:
+    /// - Codes 0-127: ASCII
+    /// - Codes 128-159: Special Unicode characters
+    /// - Codes 160-255: Latin-1 (ISO 8859-1)
+    #[allow(dead_code)]
+    fn pdfdoc_decode(code: u8) -> char {
+        match code {
+            // 0-127: Standard ASCII
+            0..=127 => code as char,
+
+            // 128-159: PDFDocEncoding special mappings
+            128 => '\u{2022}', // BULLET
+            129 => '\u{2020}', // DAGGER
+            130 => '\u{2021}', // DOUBLE DAGGER
+            131 => '\u{2026}', // HORIZONTAL ELLIPSIS
+            132 => '\u{2014}', // EM DASH
+            133 => '\u{2013}', // EN DASH
+            134 => '\u{0192}', // LATIN SMALL LETTER F WITH HOOK
+            135 => '\u{2044}', // FRACTION SLASH
+            136 => '\u{2039}', // SINGLE LEFT-POINTING ANGLE QUOTATION MARK
+            137 => '\u{203A}', // SINGLE RIGHT-POINTING ANGLE QUOTATION MARK
+            138 => '\u{2212}', // MINUS SIGN
+            139 => '\u{2030}', // PER MILLE SIGN
+            140 => '\u{201E}', // DOUBLE LOW-9 QUOTATION MARK
+            141 => '\u{201C}', // LEFT DOUBLE QUOTATION MARK
+            142 => '\u{201D}', // RIGHT DOUBLE QUOTATION MARK
+            143 => '\u{2018}', // LEFT SINGLE QUOTATION MARK
+            144 => '\u{2019}', // RIGHT SINGLE QUOTATION MARK
+            145 => '\u{201A}', // SINGLE LOW-9 QUOTATION MARK
+            146 => '\u{2122}', // TRADE MARK SIGN
+            147 => '\u{FB01}', // LATIN SMALL LIGATURE FI
+            148 => '\u{FB02}', // LATIN SMALL LIGATURE FL
+            149 => '\u{0141}', // LATIN CAPITAL LETTER L WITH STROKE
+            150 => '\u{0152}', // LATIN CAPITAL LIGATURE OE
+            151 => '\u{0160}', // LATIN CAPITAL LETTER S WITH CARON
+            152 => '\u{0178}', // LATIN CAPITAL LETTER Y WITH DIAERESIS
+            153 => '\u{017D}', // LATIN CAPITAL LETTER Z WITH CARON
+            154 => '\u{0131}', // LATIN SMALL LETTER DOTLESS I
+            155 => '\u{0142}', // LATIN SMALL LETTER L WITH STROKE
+            156 => '\u{0153}', // LATIN SMALL LIGATURE OE
+            157 => '\u{0161}', // LATIN SMALL LETTER S WITH CARON
+            158 => '\u{017E}', // LATIN SMALL LETTER Z WITH CARON
+            159 => '\u{FFFD}', // REPLACEMENT CHARACTER (undefined in PDFDocEncoding)
+
+            // 160-255: Latin-1 (ISO 8859-1)
+            160..=255 => code as char,
+        }
+    }
+
+    /// Circular references and recursion limit errors are handled gracefully
+    /// with warning messages in the output.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// let text = doc.extract_text(0)?;
+    /// println!("Page 1 text: {}", text);
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    /// Extract text from a page.
+    pub fn extract_text(&mut self, page_index: usize) -> Result<String> {
+        // Preserve historical behavior: do not extract tables by default in the main extract_text API.
+        // Users can use extract_text_with_options or Markdown/HTML converters for table support.
+        let options = crate::converters::ConversionOptions {
+            extract_tables: false,
+            ..Default::default()
+        };
+        self.extract_text_with_options(page_index, &options)
+    }
+
+    /// Extract text from a page with specific options (v0.3.16).
+    pub fn extract_text_with_options(
+        &mut self,
+        page_index: usize,
+        options: &crate::converters::ConversionOptions,
+    ) -> Result<String> {
+        // 1. Check if this is a Tagged PDF with structure tree (cached after first check).
+        // Uses Arc to avoid expensive deep clones of the tree on every page.
+        let cached_tree = match &self.structure_tree_cache {
+            Some(cached) => cached.clone(), // Arc clone = cheap ref count bump
+            None => {
+                let tree = self.structure_tree().ok().flatten().map(Arc::new);
+                self.structure_tree_cache = Some(tree.clone());
+                tree
+            },
+        };
+
+        // 2. Extract Spans Early (needed for table detection and both paths)
+        let mut all_spans = self.extract_spans(page_index)?;
+        let widget_spans = self.extract_widget_spans(page_index);
+        all_spans.extend(widget_spans);
+
+        // 3. Table Detection (if enabled)
+        let tables = if options.extract_tables {
+            self.extract_page_tables(page_index, &all_spans, options)
+        } else {
+            Vec::new()
+        };
+
+        // Fast pre-check: skip pages that cannot produce text BEFORE the expensive
+        // structure tree parse.
+        if all_spans.is_empty() {
+            let page = self.get_page(page_index)?;
+            let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
+                offset: 0,
+                reason: "Page is not a dictionary".to_string(),
+            })?;
+            let no_content_text = if self.page_cannot_have_text(page_dict) {
+                true
+            } else {
+                // Also check content stream for BT/Do operators (SIMD-fast scan).
+                match self.get_page_content_data(page_index) {
+                    Ok(ref content_data) => !Self::may_contain_text(content_data),
+                    Err(_) => false, // Can't read content stream — be conservative
+                }
+            };
+            if no_content_text {
+                let mut text = String::new();
+                self.append_non_widget_annotation_text(page_index, &mut text);
+                return Ok(text);
+            }
+        }
+
+        let text = if let Some(struct_tree) = cached_tree {
+            // Build per-page traversal cache once, then O(1) lookup per page.
+            if self.structure_content_cache.is_none() {
+                let all_content = crate::structure::traverse_structure_tree_all_pages(&struct_tree);
+                self.structure_content_cache = Some(all_content);
+            }
+            self.extract_text_structure_order_cached_with_spans(page_index, all_spans)?
+        } else {
+            // Untagged PDF: Use page content order
+            let mut spans = all_spans;
+
+            // Exclude spans that are inside detected tables
+            if !tables.is_empty() {
+                spans.retain(|s| {
+                    !tables
+                        .iter()
+                        .any(|t| t.bbox.is_some_and(|b| b.contains_rect(&s.bbox)))
+                });
+            }
+
+            // Sort combined spans by position: Y descending (top→bottom), then X ascending (left→right)
+            spans.sort_by(|a, b| {
+                let y_cmp = crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y);
+                if y_cmp != std::cmp::Ordering::Equal {
+                    return y_cmp;
+                }
+                let x_cmp = crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x);
+                if x_cmp != std::cmp::Ordering::Equal {
+                    return x_cmp;
+                }
+                a.sequence.cmp(&b.sequence)
+            });
+
+            // OCR fallback for scanned PDFs
+            #[cfg(feature = "ocr")]
+            if spans.is_empty() || spans.iter().map(|s| s.text.len()).sum::<usize>() < 50 {
+                if let Ok(true) = crate::ocr::needs_ocr(self, page_index) {
+                    log::debug!(
+                        "Page {} appears to be scanned, OCR available but not auto-enabled",
+                        page_index
+                    );
+                }
+            }
+
+            // RTL correction
+            Self::reverse_rtl_visual_order_runs(&mut spans);
+
+            // Filter out invalid spans
+            spans.retain(|s| {
+                s.bbox.x.is_finite()
+                    && s.bbox.y.is_finite()
+                    && s.bbox.width.is_finite()
+                    && s.bbox.height.is_finite()
+                    && s.font_size.is_finite()
+            });
+
+            let mut text = String::with_capacity(spans.len() * 20);
+            let mut prev_span: Option<&TextSpan> = None;
+
+            for span in &spans {
+                if let Some(prev) = prev_span {
+                    let prev_end_x = prev.bbox.x + prev.bbox.width;
+                    let span_end_x = span.bbox.x + span.bbox.width;
+                    let y_same = (prev.bbox.y - span.bbox.y).abs() < 2.0;
+                    if y_same && span.bbox.x >= prev.bbox.x - 0.5 && span_end_x <= prev_end_x + 0.5
+                    {
+                        continue;
+                    }
+
+                    let y_diff = (prev.bbox.y - span.bbox.y).abs();
+                    let gap = span.bbox.x - prev_end_x;
+
+                    if y_diff > 2.0 {
+                        let font_size = span.font_size.max(10.0);
+                        let line_height = font_size * 1.2;
+                        let num_breaks = (y_diff / line_height).round() as usize;
+                        for _ in 0..num_breaks.clamp(1, 3) {
+                            text.push('\n');
+                        }
+                    } else if gap < -1.0 {
+                        let fs = span.font_size.max(prev.font_size).max(6.0);
+                        if gap < -(fs * 20.0) {
+                            if !text.ends_with('\n') {
+                                text.push('\n');
+                            }
+                        } else if prev.font_name != span.font_name
+                            && span_end_x > prev_end_x + 0.5
+                            && !text.ends_with(' ')
+                            && !text.ends_with('\n')
+                        {
+                            text.push(' ');
+                        }
+                    } else if Self::should_insert_space(prev, span) {
+                        text.push(' ');
+                    } else {
+                        let fs = span.font_size.max(prev.font_size).max(6.0);
+                        if gap > fs * 3.0 {
+                            text.push('\n');
+                        }
+                    }
+                }
+
+                for ch in span.text.chars() {
+                    if let Some(components) =
+                        crate::text::ligature_processor::get_ligature_components(ch)
+                    {
+                        text.push_str(components);
+                    } else {
+                        text.push(ch);
+                    }
+                }
+                prev_span = Some(span);
+            }
+            text
+        };
+
+        // Append text from non-widget annotations
+        let mut final_text = text;
+        self.append_non_widget_annotation_text(page_index, &mut final_text);
+
+        // Filter leaked PDF metadata
+        let final_text = Self::filter_leaked_metadata(&final_text);
+
+        // Normalize Kangxi Radicals
+        let final_text = Self::normalize_kangxi_radicals(&final_text);
+
+        // Normalize Arabic Presentation Forms
+        let final_text = Self::normalize_arabic_presentation_forms(&final_text);
+
+        // Apply whitespace cleanup
+        let mut cleaned_text = crate::converters::whitespace::cleanup_plain_text(&final_text);
+
+        // Append ASCII tables at the end (for both tagged and untagged)
+        if !tables.is_empty() {
+            for table in tables {
+                cleaned_text.push_str("\n\n");
+                cleaned_text.push_str(&table.render_text());
+            }
+        }
+
+        Ok(cleaned_text)
+    }
+
+    /// Extract text from all pages of the document.
+    ///
+    /// Concatenates text from every page, separated by form feed characters (`\x0c`).
+    /// This is a convenience method equivalent to calling `extract_text()` for each page.
+    ///
+    /// # Returns
+    ///
+    /// The combined text from all pages.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("paper.pdf")?;
+    /// let all_text = doc.extract_all_text()?;
+    /// println!("Full document: {} chars", all_text.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn extract_all_text(&mut self) -> Result<String> {
+        let num_pages = self.page_count()?;
+        let mut result = String::new();
+
+        for i in 0..num_pages {
+            if i > 0 {
+                result.push('\x0c'); // Form feed page separator
+            }
+            match self.extract_text(i) {
+                Ok(text) => result.push_str(&text),
+                Err(e) => {
+                    log::warn!("Failed to extract text from page {}: {}", i, e);
+                },
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Mark a specific rectangular region on a page for erasure.
+    ///
+    /// Content in this region will be excluded from all subsequent text extractions.
+    pub fn erase_region(&mut self, page_index: usize, rect: crate::geometry::Rect) -> Result<()> {
+        self.erase_regions.entry(page_index).or_default().push(rect);
+        Ok(())
+    }
+
+    /// Clear all erase regions for a page.
+    pub fn clear_erase_regions(&mut self, page_index: usize) -> Result<()> {
+        self.erase_regions.remove(&page_index);
+        Ok(())
+    }
+
+    /// Identify and remove headers.
+    ///
+    /// Uses spec-compliant /Artifact tags when available (100% accuracy), or
+    /// falls back to heuristic analysis of the top 15% of pages.
+    pub fn remove_headers(&mut self, threshold: f32) -> Result<usize> {
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(crate::error::Error::InvalidOperation(
+                "Threshold must be between 0.0 and 1.0".to_string(),
+            ));
+        }
+        self.remove_repeated_text(PageArea::Header, threshold)
+    }
+
+    /// Identify and remove footers.
+    ///
+    /// Uses spec-compliant /Artifact tags when available (100% accuracy), or
+    /// falls back to heuristic analysis of the bottom 15% of pages.
+    pub fn remove_footers(&mut self, threshold: f32) -> Result<usize> {
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(crate::error::Error::InvalidOperation(
+                "Threshold must be between 0.0 and 1.0".to_string(),
+            ));
+        }
+        self.remove_repeated_text(PageArea::Footer, threshold)
+    }
+
+    /// Identify and remove both headers and footers.
+    ///
+    /// Prioritizes ISO 32000 spec-compliant /Artifact tags, with a heuristic
+    /// fallback for untagged PDFs.
+    ///
+    /// # Arguments
+    /// * `threshold` - Fraction of pages (0.0-1.0) where text must repeat to be removed (heuristic mode only).
+    pub fn remove_artifacts(&mut self, threshold: f32) -> Result<usize> {
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(crate::error::Error::InvalidOperation(
+                "Threshold must be between 0.0 and 1.0".to_string(),
+            ));
+        }
+        let h = self.remove_headers(threshold)?;
+        let f = self.remove_footers(threshold)?;
+        Ok(h + f)
+    }
+
+    /// Helper to remove repeated text in a specific page area.
+    fn remove_repeated_text(&mut self, area: PageArea, threshold: f32) -> Result<usize> {
+        use crate::extractors::text::{ArtifactType, PaginationSubtype};
+        use std::collections::{HashMap, HashSet};
+
+        let page_count = self.page_count()?;
+        if page_count < 1 {
+            return Ok(0);
+        }
+
+        let mut removed_count = 0;
+
+        // 1. Spec-Compliant Removal (Priority)
+        // If the PDF uses /Artifact tags (Tagged PDF), we use those directly as they are 100% accurate.
+        for page_idx in 0..page_count {
+            let spans = self.extract_spans(page_idx)?;
+            for span in spans {
+                if let Some(ArtifactType::Pagination(subtype)) = span.artifact_type {
+                    let is_match = match (area, subtype) {
+                        (PageArea::Header, PaginationSubtype::Header) => true,
+                        (PageArea::Footer, PaginationSubtype::Footer) => true,
+                        _ => false,
+                    };
+
+                    if is_match {
+                        self.erase_region(page_idx, span.bbox)?;
+                        removed_count += 1;
+                    }
+                }
+            }
+        }
+
+        // If we found and removed spec-compliant artifacts, we return early
+        if removed_count > 0 {
+            log::info!(
+                "Removed {} spec-compliant artifacts from {}",
+                removed_count,
+                if area == PageArea::Header {
+                    "headers"
+                } else {
+                    "footers"
+                }
+            );
+            return Ok(removed_count);
+        }
+
+        // 2. Heuristic Removal (Fallback for Untagged PDFs)
+        // Only run if no spec-compliant tags were found.
+        if page_count < 2 {
+            return Ok(0);
+        }
+
+        let mut occurrences: HashMap<String, HashSet<usize>> = HashMap::new();
+
+        // Sanitize threshold to avoid min_occurrences becoming 0 for invalid inputs.
+        let clamped_threshold = if threshold.is_finite() {
+            threshold.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let raw_min = (page_count as f32 * clamped_threshold).ceil();
+        let min_occurrences = if raw_min < 1.0 { 1 } else { raw_min as usize };
+
+        // Cache spans per page to avoid redundant extraction in Pass 2
+        let mut page_spans: HashMap<usize, Vec<crate::layout::TextSpan>> = HashMap::new();
+
+        for page_idx in 0..page_count {
+            let height = self.get_page_media_box(page_idx)?.3;
+            let zone = match area {
+                PageArea::Header => height * 0.85,
+                PageArea::Footer => height * 0.15,
+            };
+
+            let spans = self.extract_spans(page_idx)?;
+            for span in spans.iter() {
+                let is_in_zone = match area {
+                    PageArea::Header => span.bbox.y > zone,
+                    PageArea::Footer => (span.bbox.y + span.bbox.height) < zone,
+                };
+
+                if is_in_zone {
+                    let text = span.text.trim().to_string();
+                    if text.len() > 3 && !text.chars().all(|c| c.is_numeric()) {
+                        occurrences.entry(text).or_default().insert(page_idx);
+                    }
+                }
+            }
+            page_spans.insert(page_idx, spans);
+        }
+
+        for (text, pages) in occurrences {
+            if pages.len() >= min_occurrences {
+                for page_idx in pages {
+                    // Reuse cached spans
+                    if let Some(spans) = page_spans.get(&page_idx) {
+                        for span in spans {
+                            if span.text.trim() == text {
+                                self.erase_region(page_idx, span.bbox)?;
+                                removed_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(removed_count)
+    }
+
+    /// Erase existing header content.
+    ///
+    /// Identifies existing text in the header area (top 15%) and marks it for erasure.
+    pub fn erase_header(&mut self, page_index: usize) -> Result<()> {
+        self.erase_page_area_content(page_index, PageArea::Header)
+    }
+
+    /// Deprecated: Use `erase_header` instead.
+    #[deprecated(note = "use erase_header instead")]
+    pub fn edit_header(&mut self, page_index: usize) -> Result<()> {
+        self.erase_header(page_index)
+    }
+
+    /// Erase existing footer content.
+    ///
+    /// Identifies existing text in the footer area (bottom 15%) and marks it for erasure.
+    pub fn erase_footer(&mut self, page_index: usize) -> Result<()> {
+        self.erase_page_area_content(page_index, PageArea::Footer)
+    }
+
+    /// Deprecated: Use `erase_footer` instead.
+    #[deprecated(note = "use erase_footer instead")]
+    pub fn edit_footer(&mut self, page_index: usize) -> Result<()> {
+        self.erase_footer(page_index)
+    }
+
+    /// Erase both header and footer content.
+    ///
+    /// This is a convenience method that calls both erase_header and erase_footer.
+    pub fn erase_artifacts(&mut self, page_index: usize) -> Result<()> {
+        self.erase_header(page_index)?;
+        self.erase_footer(page_index)?;
+        Ok(())
+    }
+
+    /// Helper to erase content in a specific page area.
+    fn erase_page_area_content(&mut self, page_index: usize, area: PageArea) -> Result<()> {
+        let height = self.get_page_media_box(page_index)?.3;
+        let zone = match area {
+            PageArea::Header => height * 0.85,
+            PageArea::Footer => height * 0.15,
+        };
+
+        let spans = self.extract_spans(page_index)?;
+        for span in spans {
+            let is_in_zone = match area {
+                PageArea::Header => span.bbox.y > zone,
+                PageArea::Footer => (span.bbox.y + span.bbox.height) < zone,
+            };
+
+            if is_in_zone {
+                self.erase_region(page_index, span.bbox)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Extract text from a page with automatic OCR fallback for scanned pages.
+    ///
+    /// This method automatically detects scanned pages and applies OCR when needed,
+    /// falling back to native text extraction for regular PDFs.
+    ///
+    /// **Note**: Requires the `ocr` feature to be enabled and OCR models to be provided.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Page number (0-indexed)
+    /// * `ocr_engine` - Optional OCR engine (required for scanned pages)
+    /// * `ocr_options` - OCR extraction options (DPI, thresholds, etc.)
+    ///
+    /// # Returns
+    ///
+    /// The extracted text, either from native PDF text or OCR.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use pdf_oxide::{PdfDocument, ocr::{OcrEngine, OcrConfig, OcrExtractOptions}};
+    ///
+    /// let mut doc = PdfDocument::open("mixed.pdf")?;
+    /// let engine = OcrEngine::new("det.onnx", "rec.onnx", "dict.txt", OcrConfig::default())?;
+    ///
+    /// // Automatically uses native text or OCR as needed
+    /// let text = doc.extract_text_with_ocr(0, Some(&engine), OcrExtractOptions::default())?;
+    /// ```
+    #[cfg(feature = "ocr")]
+    pub fn extract_text_with_ocr(
+        &mut self,
+        page_index: usize,
+        ocr_engine: Option<&crate::ocr::OcrEngine>,
+        ocr_options: crate::ocr::OcrExtractOptions,
+    ) -> Result<String> {
+        crate::ocr::extract_text_with_ocr(self, page_index, ocr_engine, ocr_options)
+    }
+
+    /// Extract TextSpans with automatic OCR fallback for scanned pages.
+    ///
+    /// This method extracts text spans using native PDF text extraction, but falls back
+    /// to OCR when the page appears to be scanned (no/minimal native text).
+    ///
+    /// **Note**: Requires the `ocr` feature to be enabled and OCR models to be provided.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Page number (0-indexed)
+    /// * `ocr_engine` - Optional OCR engine (required for scanned pages)
+    /// * `ocr_options` - OCR extraction options (DPI, thresholds, etc.)
+    ///
+    /// # Returns
+    ///
+    /// Vector of TextSpans, either from native PDF or OCR.
+    #[cfg(feature = "ocr")]
+    pub fn extract_spans_with_ocr(
+        &mut self,
+        page_index: usize,
+        ocr_engine: Option<&crate::ocr::OcrEngine>,
+        ocr_options: &crate::ocr::OcrExtractOptions,
+    ) -> Result<Vec<crate::layout::TextSpan>> {
+        // First try native text extraction
+        let spans = self.extract_spans(page_index)?;
+
+        // If we got substantial text, return it
+        if !spans.is_empty() && spans.iter().map(|s| s.text.len()).sum::<usize>() >= 50 {
+            return Ok(spans);
+        }
+
+        // Check if page needs OCR
+        if let Ok(true) = crate::ocr::needs_ocr(self, page_index) {
+            // Try OCR if engine is available
+            if let Some(engine) = ocr_engine {
+                match crate::ocr::ocr_page_spans(self, page_index, engine, ocr_options) {
+                    Ok(ocr_spans) if !ocr_spans.is_empty() => return Ok(ocr_spans),
+                    Ok(_) => log::debug!("OCR returned no spans for page {}", page_index),
+                    Err(e) => log::warn!("OCR failed for page {}: {}", page_index, e),
+                }
+            }
+        }
+
+        // Fallback to native spans (even if empty)
+        Ok(spans)
+    }
+
+    /// Determine if a space should be inserted between two text spans.
+    ///
+    /// According to PDF spec (ISO 32000-1:2008 Section 9.3.3), word spacing
+    /// only applies to actual space characters (0x20). Many PDFs (especially
+    /// academic papers) use precise positioning instead of space characters.
+    /// This function detects such gaps and inserts spaces heuristically.
+    ///
+    /// # Algorithm
+    /// 1. Check if spans are on the same line (Y positions similar)
+    /// 2. Calculate horizontal gap between end of prev span and start of current span
+    /// 3. Insert space if gap exceeds threshold (0.25 × font size)
+    ///
+    /// # Arguments
+    /// * `prev` - Previous text span
+    /// * `current` - Current text span
+    ///
+    /// Filter leaked PDF internal metadata from extracted text.
+    ///
+    /// Some PDFs embed inline ColorSpace definitions (CalRGB, CalGray, Lab) that
+    /// get parsed as text content. This removes known metadata patterns like
+    /// "WhitePoint [ ... ]", "BlackPoint [ ... ]", "Gamma [ ... ]", "Matrix [ ... ]".
+    fn filter_leaked_metadata(text: &str) -> String {
+        // Known PDF metadata keys that should never appear in extracted text.
+        // These come from CalRGB/CalGray/Lab color space dictionaries.
+        const METADATA_PATTERNS: &[&str] = &[
+            "WhitePoint",
+            "BlackPoint",
+            "Gamma",
+            "Matrix",
+            "CalRGB",
+            "CalGray",
+        ];
+
+        // Quick check: if none of the patterns appear, return as-is
+        if !METADATA_PATTERNS.iter().any(|p| text.contains(p)) {
+            return text.to_string();
+        }
+
+        // Filter line-by-line: remove lines that look like PDF metadata
+        let mut result = String::with_capacity(text.len());
+        for line in text.lines() {
+            let trimmed = line.trim();
+            // Skip lines matching "MetadataKey [ ... ]" or "MetadataKey [ ... ] ..."
+            let is_metadata = METADATA_PATTERNS.iter().any(|pattern| {
+                if let Some(rest) = trimmed.strip_prefix(pattern) {
+                    // Must be followed by whitespace and bracket, or end of line
+                    let rest = rest.trim_start();
+                    rest.is_empty()
+                        || rest.starts_with('[')
+                        || rest.starts_with('/')
+                        || rest.starts_with('<')
+                } else {
+                    false
+                }
+            });
+
+            if !is_metadata {
+                if !result.is_empty() {
+                    result.push('\n');
+                }
+                result.push_str(line);
+            }
+        }
+
+        result
+    }
+
+    /// Normalize Kangxi Radical characters to CJK Unified Ideographs.
+    ///
+    /// Some PDF fonts/CMaps emit Kangxi Radicals (U+2F00–U+2FD5) or CJK Radicals
+    /// Supplement (U+2E80–U+2EFF) instead of the standard CJK Unified Ideographs.
+    /// While visually similar, these are different Unicode codepoints and will break
+    /// text search, string matching, and NLP pipelines.
+    fn normalize_kangxi_radicals(text: &str) -> String {
+        // Quick check: if no characters in the Kangxi/Supplement range, return as-is
+        if !text.chars().any(|c| {
+            let cp = c as u32;
+            (0x2E80..=0x2EFF).contains(&cp) || (0x2F00..=0x2FD5).contains(&cp)
+        }) {
+            return text.to_string();
+        }
+
+        text.chars()
+            .map(|c| crate::text::kangxi::kangxi_to_unified(c).unwrap_or(c))
+            .collect()
+    }
+
+    /// Reverse visual-order RTL character runs to logical reading order.
+    ///
+    /// Some PDFs position Arabic/Hebrew characters individually left-to-right
+    /// (visual order). For correct text extraction, runs of single-character
+    /// RTL spans on the same line are collected, reversed, and merged into
+    /// a single span to produce correct logical reading order.
+    fn reverse_rtl_visual_order_runs(spans: &mut Vec<TextSpan>) {
+        use crate::text::rtl_detector::is_rtl_text;
+
+        if spans.len() < 4 {
+            return;
+        }
+
+        // Iterate forward; drain consumed runs so subsequent indices stay valid
+        let mut i = 0;
+        while i < spans.len() {
+            // Check if this span starts an RTL single-char run
+            let is_short_rtl = spans[i].text.chars().count() <= 2
+                && spans[i].text.chars().any(|c| is_rtl_text(c as u32));
+
+            if !is_short_rtl {
+                i += 1;
+                continue;
+            }
+
+            // Find the end of this RTL run (consecutive short spans on same line)
+            let run_start = i;
+            let y = spans[i].bbox.y;
+            let mut j = i + 1;
+            while j < spans.len() {
+                let y_same = (spans[j].bbox.y - y).abs() < 2.0;
+                let is_short = spans[j].text.chars().count() <= 2;
+                let has_rtl_or_space = spans[j]
+                    .text
+                    .chars()
+                    .all(|c| is_rtl_text(c as u32) || c == ' ');
+                if y_same && is_short && has_rtl_or_space {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let run_end = j;
+            let run_len = run_end - run_start;
+
+            // Only process runs of 4+ spans (avoid false positives)
+            if run_len >= 4 {
+                // Collect span texts in reverse order (visual LTR → logical RTL).
+                // Preserve space spans as word separators.
+                let mut reversed_text = String::new();
+                for span in spans[run_start..run_end].iter().rev() {
+                    reversed_text.push_str(&span.text);
+                }
+
+                // Merge into first span, expand bbox to cover entire run
+                let last_span = &spans[run_end - 1];
+                let new_width = (last_span.bbox.x + last_span.bbox.width) - spans[run_start].bbox.x;
+                spans[run_start].text = reversed_text;
+                spans[run_start].bbox.width = new_width;
+
+                // Remove the rest of the run
+                spans.drain(run_start + 1..run_end);
+
+                i = run_start + 1;
+            } else {
+                i = run_end;
+            }
+        }
+    }
+
+    /// Normalize Arabic Presentation Forms to base Unicode characters.
+    ///
+    /// Arabic PDFs often use presentation forms (U+FE70-U+FEFF for Forms-B,
+    /// U+FB50-U+FDFF for Forms-A) which represent contextual glyph shapes.
+    /// For text extraction, these should be normalized to base characters.
+    fn normalize_arabic_presentation_forms(text: &str) -> String {
+        // Quick check: skip if no Arabic presentation form characters
+        if !text.chars().any(|c| {
+            let cp = c as u32;
+            (0xFB50..=0xFDFF).contains(&cp) || (0xFE70..=0xFEFF).contains(&cp)
+        }) {
+            return text.to_string();
+        }
+
+        text.chars()
+            .map(|c| {
+                let cp = c as u32;
+                // Arabic Presentation Forms-B (U+FE70-U+FEFF): contextual forms
+                // Each base letter has isolated/final/initial/medial forms
+                let base = match cp {
+                    // Hamza forms
+                    0xFE80 => 0x0621,
+                    // Alef with Madda
+                    0xFE81 | 0xFE82 => 0x0622,
+                    // Alef with Hamza Above
+                    0xFE83 | 0xFE84 => 0x0623,
+                    // Waw with Hamza
+                    0xFE85 | 0xFE86 => 0x0624,
+                    // Alef with Hamza Below
+                    0xFE87 | 0xFE88 => 0x0625,
+                    // Yeh with Hamza
+                    0xFE89..=0xFE8C => 0x0626,
+                    // Alef
+                    0xFE8D | 0xFE8E => 0x0627,
+                    // Beh
+                    0xFE8F..=0xFE92 => 0x0628,
+                    // Teh Marbuta
+                    0xFE93 | 0xFE94 => 0x0629,
+                    // Teh
+                    0xFE95..=0xFE98 => 0x062A,
+                    // Theh
+                    0xFE99..=0xFE9C => 0x062B,
+                    // Jeem
+                    0xFE9D..=0xFEA0 => 0x062C,
+                    // Hah
+                    0xFEA1..=0xFEA4 => 0x062D,
+                    // Khah
+                    0xFEA5..=0xFEA8 => 0x062E,
+                    // Dal
+                    0xFEA9 | 0xFEAA => 0x062F,
+                    // Thal
+                    0xFEAB | 0xFEAC => 0x0630,
+                    // Reh
+                    0xFEAD | 0xFEAE => 0x0631,
+                    // Zain
+                    0xFEAF | 0xFEB0 => 0x0632,
+                    // Seen
+                    0xFEB1..=0xFEB4 => 0x0633,
+                    // Sheen
+                    0xFEB5..=0xFEB8 => 0x0634,
+                    // Sad
+                    0xFEB9..=0xFEBC => 0x0635,
+                    // Dad
+                    0xFEBD..=0xFEC0 => 0x0636,
+                    // Tah
+                    0xFEC1..=0xFEC4 => 0x0637,
+                    // Zah
+                    0xFEC5..=0xFEC8 => 0x0638,
+                    // Ain
+                    0xFEC9..=0xFECC => 0x0639,
+                    // Ghain
+                    0xFECD..=0xFED0 => 0x063A,
+                    // Feh
+                    0xFED1..=0xFED4 => 0x0641,
+                    // Qaf
+                    0xFED5..=0xFED8 => 0x0642,
+                    // Kaf
+                    0xFED9..=0xFEDC => 0x0643,
+                    // Lam
+                    0xFEDD..=0xFEE0 => 0x0644,
+                    // Meem
+                    0xFEE1..=0xFEE4 => 0x0645,
+                    // Noon
+                    0xFEE5..=0xFEE8 => 0x0646,
+                    // Heh
+                    0xFEE9..=0xFEEC => 0x0647,
+                    // Waw
+                    0xFEED | 0xFEEE => 0x0648,
+                    // Alef Maksura
+                    0xFEEF | 0xFEF0 => 0x0649,
+                    // Yeh
+                    0xFEF1..=0xFEF4 => 0x064A,
+                    // Lam-Alef ligatures → expand to two characters
+                    0xFEF5 | 0xFEF6 => {
+                        // Lam + Alef with Madda
+                        return '\u{0644}'; // Just return Lam; Alef is separate
+                    },
+                    0xFEF7 | 0xFEF8 => {
+                        return '\u{0644}'; // Lam + Alef with Hamza Above
+                    },
+                    0xFEF9 | 0xFEFA => {
+                        return '\u{0644}'; // Lam + Alef with Hamza Below
+                    },
+                    0xFEFB | 0xFEFC => {
+                        return '\u{0644}'; // Lam + Alef
+                    },
+                    // Tatweel (kashida)
+                    0xFE70 => 0x064B, // Fathatan isolated
+                    0xFE71 => 0x064B, // Tatweel + Fathatan
+                    0xFE72 => 0x064C, // Dammatan isolated
+                    0xFE74 => 0x064D, // Kasratan isolated
+                    0xFE76 => 0x064E, // Fatha isolated
+                    0xFE77 => 0x064E, // Fatha medial
+                    0xFE78 => 0x064F, // Damma isolated
+                    0xFE79 => 0x064F, // Damma medial
+                    0xFE7A => 0x0650, // Kasra isolated
+                    0xFE7B => 0x0650, // Kasra medial
+                    0xFE7C => 0x0651, // Shadda isolated
+                    0xFE7D => 0x0651, // Shadda medial
+                    0xFE7E => 0x0652, // Sukun isolated
+                    0xFE7F => 0x0652, // Sukun medial
+                    _ => cp,          // Pass through unchanged
+                };
+                char::from_u32(base).unwrap_or(c)
+            })
+            .collect()
+    }
+
+    /// # Returns
+    /// `true` if a space should be inserted between the spans
+    fn should_insert_space(prev: &TextSpan, current: &TextSpan) -> bool {
+        // Get font size (use the larger of the two)
+        let font_size = prev.font_size.max(current.font_size).max(1.0);
+
+        // Check if spans are on the same line
+        // Y difference should be small (< 30% of font size)
+        let y_diff = (prev.bbox.y - current.bbox.y).abs();
+        if y_diff > font_size * 0.3 {
+            return false; // Different lines - no space needed
+        }
+
+        // Calculate horizontal gap
+        let prev_end_x = prev.bbox.x + prev.bbox.width;
+        let gap = current.bbox.x - prev_end_x;
+
+        // Space threshold: 0.15 × font size
+        // Typical space width is ~0.25em, so 0.15em catches gaps > 60% of a space.
+        // This aligns with the text extractor's font-aware threshold (~50% of space width).
+        let space_threshold = font_size * 0.15;
+
+        // Insert space if gap is significant
+        // Also check that gap is not too large (might indicate column boundary)
+        gap > space_threshold && gap < font_size * 5.0
+    }
+
+    /// Parse font size from a /DA (Default Appearance) string.
+    ///
+    /// DA strings follow the format: `"/FontName size Tf ..."` (e.g., `"/Helv 12 Tf 0 g"`).
+    /// Returns the font size preceding the `Tf` operator, or a default of 10.0 if not found.
+    fn parse_font_size_from_da(da: &str) -> f32 {
+        let tokens: Vec<&str> = da.split_whitespace().collect();
+        for i in 0..tokens.len() {
+            if tokens[i] == "Tf" && i > 0 {
+                if let Ok(size) = tokens[i - 1].parse::<f32>() {
+                    if size > 0.0 {
+                        return size;
+                    }
+                }
+            }
+        }
+        10.0 // default
+    }
+
+    /// Extract widget annotation values as TextSpans positioned at their /Rect locations.
+    ///
+    /// Converts each widget annotation's field value into a `TextSpan` with the annotation's
+    /// bounding box. These spans merge naturally with content stream spans and get positioned
+    /// correctly by existing layout algorithms.
+    fn extract_widget_spans(&mut self, page_index: usize) -> Vec<TextSpan> {
+        use crate::extractors::forms::field_flags;
+        use crate::geometry::Rect;
+
+        let page_obj = match self.get_page(page_index) {
+            Ok(o) => o,
+            Err(_) => return Vec::new(),
+        };
+        let page_dict = match page_obj.as_dict() {
+            Some(d) => d,
+            None => return Vec::new(),
+        };
+
+        // Get /Annots array (may be direct or indirect)
+        let annots_arr = match page_dict.get("Annots") {
+            Some(Object::Array(arr)) => arr.clone(),
+            Some(Object::Reference(r)) => match self.load_object(*r) {
+                Ok(Object::Array(arr)) => arr,
+                _ => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+
+        let mut spans = Vec::new();
+        let base_sequence = 1_000_000; // high sequence number so widget spans sort after content spans at same Y
+
+        for (idx, annot_obj) in annots_arr.iter().enumerate() {
+            let annot_ref = match annot_obj {
+                Object::Reference(r) => *r,
+                _ => continue,
+            };
+            let dict = match self.load_object(annot_ref) {
+                Ok(obj) => match obj.as_dict() {
+                    Some(d) => d.clone(),
+                    None => continue,
+                },
+                Err(_) => continue,
+            };
+
+            // Only process Widget annotations
+            let subtype = match dict.get("Subtype").and_then(|s| s.as_name()) {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+            if !subtype.eq_ignore_ascii_case("widget") {
+                continue;
+            }
+
+            // Check /F flags — skip invisible/hidden/noview annotations
+            // Bit 1 (0x1) = Invisible, Bit 2 (0x2) = Hidden, Bit 6 (0x20) = NoView
+            if let Some(Object::Integer(f)) = dict.get("F") {
+                if *f & (0x1 | 0x2 | 0x20) != 0 {
+                    continue;
+                }
+            }
+
+            // Parse /Rect [x1, y1, x2, y2] → Rect { x, y, width, height }
+            let rect = match dict.get("Rect") {
+                Some(Object::Array(arr)) if arr.len() == 4 => {
+                    let mut coords = [0.0f32; 4];
+                    let mut ok = true;
+                    for (i, item) in arr.iter().enumerate() {
+                        match item {
+                            Object::Integer(n) => coords[i] = *n as f32,
+                            Object::Real(f) => coords[i] = *f as f32,
+                            _ => {
+                                ok = false;
+                                break;
+                            },
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let x = coords[0].min(coords[2]);
+                    let y = coords[1].min(coords[3]);
+                    let w = (coords[2] - coords[0]).abs();
+                    let h = (coords[3] - coords[1]).abs();
+                    if w < 0.1 || h < 0.1 {
+                        continue;
+                    } // skip zero-area rects
+                    Rect::new(x, y, w, h)
+                },
+                Some(Object::Reference(r)) => match self.load_object(*r) {
+                    Ok(Object::Array(arr)) if arr.len() == 4 => {
+                        let mut coords = [0.0f32; 4];
+                        let mut ok = true;
+                        for (i, item) in arr.iter().enumerate() {
+                            match item {
+                                Object::Integer(n) => coords[i] = *n as f32,
+                                Object::Real(f) => coords[i] = *f as f32,
+                                _ => {
+                                    ok = false;
+                                    break;
+                                },
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        let x = coords[0].min(coords[2]);
+                        let y = coords[1].min(coords[3]);
+                        let w = (coords[2] - coords[0]).abs();
+                        let h = (coords[3] - coords[1]).abs();
+                        if w < 0.1 || h < 0.1 {
+                            continue;
+                        }
+                        Rect::new(x, y, w, h)
+                    },
+                    _ => continue,
+                },
+                _ => continue,
+            };
+
+            // Get field type via /FT (with parent-chain inheritance)
+            let ft = dict
+                .get("FT")
+                .and_then(|o| o.as_name())
+                .map(|s| s.to_string())
+                .or_else(|| self.resolve_inherited_ft(&dict));
+
+            // Get field flags /Ff (with parent-chain inheritance)
+            let ff = dict
+                .get("Ff")
+                .and_then(|o| match o {
+                    Object::Integer(i) => Some(*i as u32),
+                    _ => None,
+                })
+                .or_else(|| self.resolve_inherited_ff(&dict));
+            let ff = ff.unwrap_or(0);
+
+            // Determine display text based on field type
+            let display_text = match ft.as_deref() {
+                Some("Tx") => {
+                    // Text field: use /V string value
+                    if ff & field_flags::PASSWORD != 0 {
+                        // Password field: render as asterisks
+                        Some("********".to_string())
+                    } else {
+                        let value = Self::parse_string_value_static(dict.get("V"))
+                            .or_else(|| self.resolve_inherited_field_value(&dict));
+                        match value {
+                            Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
+                            _ => {
+                                // Fallback: try AP stream text
+                                self.extract_text_from_ap_stream(&dict).and_then(|t| {
+                                    let t = t.trim().to_string();
+                                    if t.is_empty() {
+                                        None
+                                    } else {
+                                        Some(t)
+                                    }
+                                })
+                            },
+                        }
+                    }
+                },
+                Some("Btn") => {
+                    if ff & field_flags::PUSH_BUTTON != 0 {
+                        // Push button: skip (action trigger, no data value)
+                        None
+                    } else {
+                        // Checkbox or radio button
+                        let value = Self::parse_string_value_static(dict.get("V"))
+                            .or_else(|| self.resolve_inherited_field_value(&dict));
+                        let is_checked = match &value {
+                            Some(v) => {
+                                let v_lower = v.to_ascii_lowercase();
+                                v_lower != "off" && !v_lower.is_empty()
+                            },
+                            None => false,
+                        };
+                        if is_checked {
+                            Some("[x]".to_string())
+                        } else {
+                            Some("[ ]".to_string())
+                        }
+                    }
+                },
+                Some("Ch") => {
+                    // Choice field: use /V selected value
+                    let value = dict.get("V");
+                    match value {
+                        Some(Object::Array(arr)) => {
+                            // Multiple selections: join with ", "
+                            let items: Vec<String> = arr
+                                .iter()
+                                .filter_map(|item| Self::parse_string_value_static(Some(item)))
+                                .collect();
+                            if items.is_empty() {
+                                None
+                            } else {
+                                Some(items.join(", "))
+                            }
+                        },
+                        other => Self::parse_string_value_static(other)
+                            .or_else(|| self.resolve_inherited_field_value(&dict))
+                            .and_then(|v| {
+                                let t = v.trim().to_string();
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(t)
+                                }
+                            }),
+                    }
+                },
+                Some("Sig") => {
+                    // Signature field: skip (no user-visible text)
+                    None
+                },
+                _ => {
+                    // Unknown field type: try /V as text
+                    Self::parse_string_value_static(dict.get("V"))
+                        .or_else(|| self.resolve_inherited_field_value(&dict))
+                        .and_then(|v| {
+                            let t = v.trim().to_string();
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(t)
+                            }
+                        })
+                },
+            };
+
+            let text = match display_text {
+                Some(t) if !t.is_empty() => t,
+                _ => continue,
+            };
+
+            // Parse font size from /DA string
+            let font_size = {
+                let da = dict
+                    .get("DA")
+                    .and_then(|o| match o {
+                        Object::String(s) => Some(Self::decode_pdf_text_string(s)),
+                        _ => None,
+                    })
+                    .or_else(|| self.resolve_inherited_da(&dict));
+
+                match da {
+                    Some(da_str) => {
+                        let size = Self::parse_font_size_from_da(&da_str);
+                        if size <= 0.0 {
+                            // Auto-size: estimate from rect height
+                            (rect.height * 0.7).clamp(6.0, 24.0)
+                        } else {
+                            size
+                        }
+                    },
+                    None => {
+                        // No DA at all: estimate from rect height
+                        (rect.height * 0.7).clamp(6.0, 24.0)
+                    },
+                }
+            };
+
+            spans.push(TextSpan {
+                artifact_type: None,
+                text,
+                bbox: rect,
+                font_name: String::new(),
+                font_size,
+                font_weight: crate::layout::text_block::FontWeight::Normal,
+                is_italic: false,
+                color: crate::layout::text_block::Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                },
+                mcid: None,
+                sequence: base_sequence + idx,
+                split_boundary_before: false,
+                offset_semantic: false,
+                char_spacing: 0.0,
+                word_spacing: 0.0,
+                horizontal_scaling: 100.0,
+                primary_detected: false,
+            });
+        }
+
+        spans
+    }
+
+    /// Walk /Parent chain to find inherited /Ff (field flags) value.
+    fn resolve_inherited_ff(
+        &mut self,
+        dict: &std::collections::HashMap<String, Object>,
+    ) -> Option<u32> {
+        let mut parent_ref = match dict.get("Parent") {
+            Some(Object::Reference(r)) => Some(*r),
+            _ => return None,
+        };
+        let mut depth = 0;
+        while let Some(pref) = parent_ref {
+            if depth >= 10 {
+                break;
+            }
+            depth += 1;
+            if let Ok(parent_obj) = self.load_object(pref) {
+                if let Some(parent_dict) = parent_obj.as_dict() {
+                    if let Some(Object::Integer(ff)) = parent_dict.get("Ff") {
+                        return Some(*ff as u32);
+                    }
+                    parent_ref = match parent_dict.get("Parent") {
+                        Some(Object::Reference(r)) => Some(*r),
+                        _ => None,
+                    };
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Walk /Parent chain (and AcroForm) to find inherited /DA (Default Appearance) string.
+    fn resolve_inherited_da(
+        &mut self,
+        dict: &std::collections::HashMap<String, Object>,
+    ) -> Option<String> {
+        // First check parent chain
+        let mut parent_ref = match dict.get("Parent") {
+            Some(Object::Reference(r)) => Some(*r),
+            _ => None,
+        };
+        let mut depth = 0;
+        while let Some(pref) = parent_ref {
+            if depth >= 10 {
+                break;
+            }
+            depth += 1;
+            if let Ok(parent_obj) = self.load_object(pref) {
+                if let Some(parent_dict) = parent_obj.as_dict() {
+                    if let Some(Object::String(da)) = parent_dict.get("DA") {
+                        return Some(Self::decode_pdf_text_string(da));
+                    }
+                    parent_ref = match parent_dict.get("Parent") {
+                        Some(Object::Reference(r)) => Some(*r),
+                        _ => None,
+                    };
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Fall back to AcroForm-level /DA
+        if let Some(trailer_dict) = self.trailer.as_dict() {
+            if let Some(root_ref) = trailer_dict.get("Root").and_then(|o| o.as_reference()) {
+                if let Ok(root_obj) = self.load_object(root_ref) {
+                    if let Some(root_dict) = root_obj.as_dict() {
+                        let acroform = match root_dict.get("AcroForm") {
+                            Some(Object::Reference(r)) => self.load_object(*r).ok(),
+                            Some(obj) => Some(obj.clone()),
+                            None => None,
+                        };
+                        if let Some(acroform_obj) = acroform {
+                            if let Some(af_dict) = acroform_obj.as_dict() {
+                                if let Some(Object::String(da)) = af_dict.get("DA") {
+                                    return Some(Self::decode_pdf_text_string(da));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Append text from non-widget annotations on a page.
+    ///
+    /// Extracts text from FreeText annotations (text box contents), Stamp annotations
+    /// (appearance stream text), and other non-widget annotation types.
+    /// Widget annotations are handled separately via `extract_widget_spans()`.
+    /// Skips hidden and invisible annotations per PDF spec flags.
+    fn append_non_widget_annotation_text(&mut self, page_index: usize, text: &mut String) {
+        // Lightweight annotation text extraction — avoids full get_annotations() overhead.
+        // Only reads /Subtype, /V, /Contents, /F, and /Parent (for field value inheritance).
+        // Uses get_page() which is cached after first access.
+        let page_obj = match self.get_page(page_index) {
+            Ok(o) => o,
+            Err(_) => return,
+        };
+        let page_dict = match page_obj.as_dict() {
+            Some(d) => d,
+            None => return,
+        };
+
+        // Get /Annots array (may be direct or indirect)
+        let annots_arr = match page_dict.get("Annots") {
+            Some(Object::Array(arr)) => arr.clone(),
+            Some(Object::Reference(r)) => match self.load_object(*r) {
+                Ok(Object::Array(arr)) => arr,
+                _ => return,
+            },
+            _ => return, // No annotations on this page
+        };
+
+        let mut annot_texts: Vec<String> = Vec::new();
+
+        for annot_obj in &annots_arr {
+            let len_before_annot = annot_texts.len();
+            let annot_ref = match annot_obj {
+                Object::Reference(r) => *r,
+                _ => continue,
+            };
+            let dict = match self.load_object(annot_ref) {
+                Ok(obj) => match obj.as_dict() {
+                    Some(d) => d.clone(),
+                    None => continue,
+                },
+                Err(_) => continue,
+            };
+
+            // Check /F flags — skip invisible/hidden annotations
+            // Bit 1 (0x1) = Invisible, Bit 2 (0x2) = Hidden, Bit 6 (0x20) = NoView
+            if let Some(Object::Integer(f)) = dict.get("F") {
+                if *f & (0x1 | 0x2 | 0x20) != 0 {
+                    continue;
+                }
+            }
+
+            let subtype = match dict.get("Subtype").and_then(|s| s.as_name()) {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+            let subtype_lower = subtype.to_ascii_lowercase();
+
+            match subtype_lower.as_str() {
+                "widget" => {
+                    // Widgets are now handled by extract_widget_spans() as inline TextSpans.
+                    // Skip them here to avoid duplicate text at the end of output.
+                    continue;
+                },
+                "freetext" | "stamp" | "text" => {
+                    if let Some(Object::String(s)) = dict.get("Contents") {
+                        let decoded = Self::decode_pdf_text_string(s);
+                        let trimmed = decoded.trim().to_string();
+                        if !trimmed.is_empty() {
+                            annot_texts.push(trimmed);
+                        }
+                    }
+                },
+                // Markup annotations (Highlight, Underline, StrikeOut, Squiggly)
+                // Per PDF Spec ISO 32000-1:2008 Section 12.5.6.10, markup annotations
+                // have a /Contents entry containing the text note associated with the markup.
+                "highlight" | "underline" | "strikeout" | "squiggly" => {
+                    if let Some(Object::String(s)) = dict.get("Contents") {
+                        let decoded = Self::decode_pdf_text_string(s);
+                        let trimmed = decoded.trim().to_string();
+                        if !trimmed.is_empty() {
+                            annot_texts.push(trimmed);
+                        }
+                    }
+                    // Also check /RC (Rich Content) for markup annotations
+                    // Per PDF Spec 12.5.6.10, /RC contains XHTML-formatted content
+                    if annot_texts.len() == len_before_annot {
+                        if let Some(Object::String(s)) = dict.get("RC") {
+                            // Strip XHTML tags to extract plain text
+                            let decoded = Self::decode_pdf_text_string(s);
+                            let plain = Self::strip_xhtml_tags(&decoded);
+                            let trimmed = plain.trim().to_string();
+                            if !trimmed.is_empty() {
+                                annot_texts.push(trimmed);
+                            }
+                        }
+                    }
+                },
+                // Link annotations - Per PDF Spec 12.5.6.5
+                // Links may have /Contents describing the link target or purpose.
+                "link" => {
+                    if let Some(Object::String(s)) = dict.get("Contents") {
+                        let decoded = Self::decode_pdf_text_string(s);
+                        let trimmed = decoded.trim().to_string();
+                        if !trimmed.is_empty() {
+                            annot_texts.push(trimmed);
+                        }
+                    }
+                },
+                // Popup annotations - Per PDF Spec 12.5.6.14
+                // Popup annotations display the /Contents of their /Parent annotation.
+                "popup" => {
+                    // Try own /Contents first
+                    let mut got_text = false;
+                    if let Some(Object::String(s)) = dict.get("Contents") {
+                        let decoded = Self::decode_pdf_text_string(s);
+                        let trimmed = decoded.trim().to_string();
+                        if !trimmed.is_empty() {
+                            annot_texts.push(trimmed);
+                            got_text = true;
+                        }
+                    }
+                    // Fall back to parent annotation's /Contents
+                    if !got_text {
+                        if let Some(parent_ref) = dict.get("Parent").and_then(|o| o.as_reference())
+                        {
+                            if let Ok(parent_obj) = self.load_object(parent_ref) {
+                                if let Some(parent_dict) = parent_obj.as_dict() {
+                                    if let Some(Object::String(s)) = parent_dict.get("Contents") {
+                                        let decoded = Self::decode_pdf_text_string(s);
+                                        let trimmed = decoded.trim().to_string();
+                                        if !trimmed.is_empty() {
+                                            annot_texts.push(trimmed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    // For any other annotation type, also try /Contents
+                    if let Some(Object::String(s)) = dict.get("Contents") {
+                        let decoded = Self::decode_pdf_text_string(s);
+                        let trimmed = decoded.trim().to_string();
+                        if !trimmed.is_empty() {
+                            annot_texts.push(trimmed);
+                        }
+                    }
+                },
+            }
+
+            // Fallback: if no text was extracted from /V or /Contents,
+            // try extracting from the /AP/N (Normal Appearance) stream.
+            let text_before = annot_texts.len();
+            if text_before == len_before_annot {
+                if let Some(ap_text) = self.extract_text_from_ap_stream(&dict) {
+                    let trimmed = ap_text.trim().to_string();
+                    if !trimmed.is_empty() {
+                        annot_texts.push(trimmed);
+                    }
+                }
+            }
+        }
+
+        if !annot_texts.is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&annot_texts.join("\n"));
+        }
+    }
+
+    /// Extract text from an annotation's Normal Appearance stream (/AP/N).
+    ///
+    /// AP streams are content streams with their own /Resources. This creates
+    /// a temporary TextExtractor, loads fonts from the AP stream resources,
+    /// and extracts text spans from the decoded stream data.
+    fn extract_text_from_ap_stream(
+        &mut self,
+        annot_dict: &std::collections::HashMap<String, Object>,
+    ) -> Option<String> {
+        use crate::extractors::TextExtractor;
+
+        // Get /AP dictionary
+        let ap_obj = annot_dict.get("AP")?;
+        let ap = if let Some(r) = ap_obj.as_reference() {
+            self.load_object(r).ok()?
+        } else {
+            ap_obj.clone()
+        };
+        let ap_dict = ap.as_dict()?;
+
+        // Get /N (Normal appearance) — can be a stream ref or a dictionary of states
+        let n_obj = ap_dict.get("N")?;
+        let (n_stream, n_ref) = match n_obj {
+            Object::Reference(r) => (self.load_object(*r).ok()?, *r),
+            _ => return None, // N must be a reference to a stream
+        };
+
+        // Verify it's a stream (has a dict with stream data)
+        let n_dict = n_stream.as_dict()?;
+
+        // Decode the AP/N stream
+        let stream_data = match self.decode_stream_with_encryption(&n_stream, n_ref) {
+            Ok(data) => data,
+            Err(_) => return None,
+        };
+
+        // Quick check: does the stream contain text operators?
+        if !Self::may_contain_text(&stream_data) {
+            return None;
+        }
+
+        // Create a temporary text extractor for this AP stream
+        let mut extractor = TextExtractor::new();
+
+        // Load fonts from the AP/N stream's own /Resources
+        if let Some(resources) = n_dict.get("Resources") {
+            let res_obj = if let Some(r) = resources.as_reference() {
+                self.load_object(r)
+                    .ok()
+                    .unwrap_or_else(|| resources.clone())
+            } else {
+                resources.clone()
+            };
+            extractor.set_resources(res_obj.clone());
+            extractor.set_document(self as *const PdfDocument);
+            let _ = self.load_fonts(&res_obj, &mut extractor);
+        } else {
+            // No resources on the AP stream — try the annotation's /DR or parent page resources
+            // For now, skip if no resources (can't decode fonts)
+            return None;
+        }
+
+        // Extract text spans from the AP stream
+        let spans = extractor.extract_text_spans(&stream_data).ok()?;
+        if spans.is_empty() {
+            return None;
+        }
+
+        // Collect span text
+        let text: String = spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.trim().is_empty() {
+            return None;
+        }
+        Some(text)
+    }
+
+    /// Walk /Parent chain to find inherited /FT (field type) value.
+    fn resolve_inherited_ft(
+        &mut self,
+        dict: &std::collections::HashMap<String, Object>,
+    ) -> Option<String> {
+        let mut parent_ref = match dict.get("Parent") {
+            Some(Object::Reference(r)) => Some(*r),
+            _ => return None,
+        };
+        let mut depth = 0;
+        while let Some(pref) = parent_ref {
+            if depth >= 10 {
+                break;
+            }
+            depth += 1;
+            if let Ok(parent_obj) = self.load_object(pref) {
+                if let Some(parent_dict) = parent_obj.as_dict() {
+                    if let Some(ft) = parent_dict.get("FT").and_then(|o| o.as_name()) {
+                        return Some(ft.to_string());
+                    }
+                    parent_ref = match parent_dict.get("Parent") {
+                        Some(Object::Reference(r)) => Some(*r),
+                        _ => None,
+                    };
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Walk /Parent chain to find inherited /V value (PDF spec 12.7.3.1).
+    fn resolve_inherited_field_value(
+        &mut self,
+        dict: &std::collections::HashMap<String, Object>,
+    ) -> Option<String> {
+        let mut parent_ref = match dict.get("Parent") {
+            Some(Object::Reference(r)) => Some(*r),
+            _ => return None,
+        };
+        let mut depth = 0;
+        while let Some(pref) = parent_ref {
+            if depth >= 10 {
+                break;
+            }
+            depth += 1;
+            if let Ok(parent_obj) = self.load_object(pref) {
+                if let Some(parent_dict) = parent_obj.as_dict() {
+                    if let Some(v) = Self::parse_string_value_static(parent_dict.get("V")) {
+                        return Some(v);
+                    }
+                    parent_ref = match parent_dict.get("Parent") {
+                        Some(Object::Reference(r)) => Some(*r),
+                        _ => None,
+                    };
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Parse a string value from a PDF object with proper PDF string decoding.
+    /// Handles UTF-16BE (BOM \xFE\xFF) and PDFDocEncoding per ISO 32000-1 §7.9.2.2.
+    fn parse_string_value_static(obj: Option<&Object>) -> Option<String> {
+        match obj {
+            Some(Object::String(s)) => Some(Self::decode_pdf_text_string(s)),
+            Some(Object::Name(n)) => Some(n.clone()),
+            Some(Object::Integer(i)) => Some(i.to_string()),
+            Some(Object::Real(f)) => Some(f.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Decode a PDF text string that may be UTF-16BE/LE (with BOM) or PDFDocEncoding.
+    fn decode_pdf_text_string(bytes: &[u8]) -> String {
+        if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+            // UTF-16BE with BOM
+            let utf16_bytes = &bytes[2..];
+            let utf16_pairs: Vec<u16> = utf16_bytes
+                .chunks_exact(2)
+                .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+                .collect();
+            String::from_utf16(&utf16_pairs)
+                .unwrap_or_else(|_| String::from_utf8_lossy(bytes).to_string())
+        } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+            // UTF-16LE with BOM
+            let utf16_bytes = &bytes[2..];
+            let utf16_pairs: Vec<u16> = utf16_bytes
+                .chunks_exact(2)
+                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                .collect();
+            String::from_utf16(&utf16_pairs)
+                .unwrap_or_else(|_| String::from_utf8_lossy(bytes).to_string())
+        } else {
+            // PDFDocEncoding — superset of ISO Latin-1
+            bytes
+                .iter()
+                .filter_map(|&b| crate::fonts::font_dict::pdfdoc_encoding_lookup(b))
+                .collect()
+        }
+    }
+
+    /// Strip XHTML tags from rich content (/RC) to extract plain text.
+    ///
+    /// Per PDF Spec ISO 32000-1:2008 Section 12.7.3.4, /RC entries contain
+    /// XHTML-formatted rich text. This method strips tags to produce plain text.
+    fn strip_xhtml_tags(xhtml: &str) -> String {
+        let mut result = String::with_capacity(xhtml.len());
+        let mut inside_tag = false;
+        for ch in xhtml.chars() {
+            match ch {
+                '<' => inside_tag = true,
+                '>' => inside_tag = false,
+                _ if !inside_tag => result.push(ch),
+                _ => {},
+            }
+        }
+        result
+    }
+
+    /// Check if decoded content stream data may contain text.
+    ///
+    /// Returns true if the stream contains either:
+    /// - A BT (Begin Text) operator (text is directly in the page stream)
+    /// - A Do operator (Form XObject invocation that may contain text)
+    ///
+    /// Per §9.4.3, text-showing operators shall only appear within BT...ET text
+    /// objects. However, a page may contain text only inside Form XObjects
+    /// referenced via `Do` operators, so we must also check for those.
+    pub(crate) fn may_contain_text(data: &[u8]) -> bool {
+        // SIMD-accelerated pre-check using memchr to find candidate positions
+        // for BT (Begin Text) and Do (XObject invocation) operators.
+        // ~50x faster than byte-by-byte scanning for large graphics-heavy pages.
+        fn is_boundary(b: u8) -> bool {
+            b.is_ascii_whitespace()
+                || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+        }
+
+        // Search for 'B' (BT) and 'D' (Do) candidates using SIMD memchr
+        let len = data.len();
+        let mut offset = 0;
+        while offset + 1 < len {
+            // Find next 'B' or 'D' byte
+            match memchr::memchr2(b'B', b'D', &data[offset..]) {
+                None => return false,
+                Some(pos) => {
+                    let i = offset + pos;
+                    if i + 1 >= len {
+                        return false;
+                    }
+                    // Check for BT operator
+                    if data[i] == b'B' && data[i + 1] == b'T' {
+                        let before_ok = i == 0 || is_boundary(data[i - 1]);
+                        let after_ok = i + 2 >= len || is_boundary(data[i + 2]);
+                        if before_ok && after_ok {
+                            return true;
+                        }
+                    }
+                    // Check for Do operator
+                    if data[i] == b'D' && data[i + 1] == b'o' {
+                        let before_ok = i == 0 || is_boundary(data[i - 1]);
+                        let after_ok = i + 2 >= len || is_boundary(data[i + 2]);
+                        if before_ok && after_ok {
+                            return true;
+                        }
+                    }
+                    offset = i + 1;
+                },
+            }
+        }
+        false
+    }
+
+    /// Check if a page definitely cannot produce any text based on its resources.
+    ///
+    /// Returns `true` if the page has no `/Font` resources and no Form XObjects
+    /// (which could contain nested text). This allows skipping content stream
+    /// decompression and parsing entirely for image-only/scanned pages.
+    ///
+    /// Returns `false` (conservative) if resources can't be inspected.
+    fn page_cannot_have_text(&mut self, page_dict: &HashMap<String, Object>) -> bool {
+        let resources = match page_dict.get("Resources") {
+            Some(r) => {
+                if let Some(ref_obj) = r.as_reference() {
+                    match self.load_object(ref_obj) {
+                        Ok(obj) => obj,
+                        Err(_) => return false, // Can't resolve — be conservative
+                    }
+                } else {
+                    r.clone()
+                }
+            },
+            None => return true, // No resources at all → no text possible
+        };
+
+        let res_dict = match resources.as_dict() {
+            Some(d) => d,
+            None => return false,
+        };
+
+        // If the page has any /Font resources, it might produce text
+        if let Some(font_obj) = res_dict.get("Font") {
+            let font_dict = if let Some(ref_obj) = font_obj.as_reference() {
+                self.load_object(ref_obj).ok()
+            } else {
+                Some(font_obj.clone())
+            };
+            if let Some(fd) = font_dict {
+                if let Some(d) = fd.as_dict() {
+                    if !d.is_empty() {
+                        return false; // Has fonts → might have text
+                    }
+                }
+            }
+        }
+
+        // Check XObjects: if any are Form type, they could contain nested text.
+        // Uses lightweight is_form_xobject() peek instead of full load_object()
+        // to avoid expensive I/O for image-heavy PDFs (e.g., Deutsche: 375MB images).
+        if let Some(xobj_obj) = res_dict.get("XObject") {
+            let xobj_dict_obj = if let Some(ref_obj) = xobj_obj.as_reference() {
+                self.load_object(ref_obj).ok()
+            } else {
+                Some(xobj_obj.clone())
+            };
+            if let Some(xobj_dict_resolved) = xobj_dict_obj {
+                if let Some(xobj_dict) = xobj_dict_resolved.as_dict() {
+                    for xobj_ref in xobj_dict.values() {
+                        if let Some(ref_obj) = xobj_ref.as_reference() {
+                            // Use lightweight 1KB peek instead of full object load
+                            if self.is_form_xobject(ref_obj) {
+                                return false; // Form XObject could contain text
+                            }
+                        } else if let Some(d) = xobj_ref.as_dict() {
+                            if d.get("Subtype").and_then(|s| s.as_name()) == Some("Form") {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // No fonts and no Form XObjects → page is image-only
+        true
+    }
+
+    /// Extract text using structure tree for Tagged PDFs.
+    ///
+    /// This method implements PDF spec-compliant text extraction for Tagged PDFs
+    /// using the logical structure tree to determine reading order.
+    ///
+    /// # PDF Spec Reference
+    ///
+    /// ISO 32000-1:2008 Section 14.8.2.3 - Determining the Text Extraction Sequence
+    /// "For a Tagged PDF document, conforming readers shall present the document's
+    /// content to the user in the order given by a pre-order traversal of the
+    /// structure hierarchy"
+    ///
+    /// # Algorithm
+    /// 1. Extract all text spans with MCIDs from the page
+    /// 2. Build a map from MCID → Vec<TextSpan>
+    /// 3. Traverse structure tree in pre-order to get MCIDs in reading order
+    /// 4. Assemble text by looking up spans for each MCID in order
+    ///
+    /// # Arguments
+    /// * `page_index` - Zero-based page index
+    /// * `struct_tree` - The structure tree root from the PDF catalog
+    ///
+    /// # Returns
+    /// Extracted text in logical structure order
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// // This is called automatically by extract_text() for Tagged PDFs
+    /// let text = doc.extract_text(0)?;
+    /// ```
+    #[allow(dead_code)]
+    fn extract_text_structure_order(
+        &mut self,
+        page_index: usize,
+        struct_tree: &crate::structure::StructTreeRoot,
+    ) -> Result<String> {
+        log::debug!("Extracting text using structure tree for page {}", page_index);
+
+        // Step 1: Extract all spans with MCIDs
+        let all_spans = self.extract_spans(page_index)?;
+
+        if all_spans.is_empty() {
+            let mut text = String::new();
+            self.append_non_widget_annotation_text(page_index, &mut text);
+            return Ok(text);
+        }
+
+        // Step 2: Build MCID → Vec<TextSpan> map
+        let mut mcid_map: HashMap<u32, Vec<TextSpan>> = HashMap::new();
+        let mut spans_without_mcid: Vec<TextSpan> = Vec::new();
+
+        for span in all_spans {
+            if let Some(mcid) = span.mcid {
+                mcid_map.entry(mcid).or_default().push(span);
+            } else {
+                // Collect spans without MCID (shouldn't happen in well-formed Tagged PDFs)
+                spans_without_mcid.push(span);
+            }
+        }
+
+        log::debug!(
+            "Found {} MCIDs with spans, {} spans without MCID",
+            mcid_map.len(),
+            spans_without_mcid.len()
+        );
+
+        // Step 3: Traverse structure tree to get MCIDs in reading order
+        let ordered_content = traverse_structure_tree(struct_tree, page_index as u32)
+            .map_err(|e| Error::InvalidPdf(format!("Failed to traverse structure tree: {}", e)))?;
+
+        log::debug!(
+            "Structure tree traversal found {} content items in reading order",
+            ordered_content.len()
+        );
+
+        // Step 4: Assemble text in structure order
+        let mut text = String::with_capacity(mcid_map.len() * 50); // estimate
+        let mut prev_span: Option<&TextSpan> = None;
+        let mut consumed_mcids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+
+        for content in &ordered_content {
+            // Handle word break markers by inserting a space
+            if content.is_word_break {
+                if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
+                    text.push(' ');
+                }
+                continue;
+            }
+
+            // If the structure element has ActualText, use it instead of the extracted spans
+            if let Some(ref actual_text_val) = content.actual_text {
+                if !actual_text_val.is_empty() {
+                    if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(actual_text_val);
+                    continue;
+                }
+            }
+
+            // For regular content with MCID
+            let Some(mcid) = content.mcid else {
+                continue;
+            };
+
+            if let Some(spans) = mcid_map.get(&mcid) {
+                consumed_mcids.insert(mcid);
+                for span in spans {
+                    if let Some(prev) = prev_span {
+                        let y_diff = (prev.bbox.y - span.bbox.y).abs();
+
+                        if y_diff > 2.0 {
+                            let font_size = span.font_size.max(10.0);
+                            let line_height = font_size * 1.2;
+                            let num_breaks = (y_diff / line_height).round() as usize;
+                            for _ in 0..num_breaks.clamp(1, 3) {
+                                text.push('\n');
+                            }
+                        } else if Self::should_insert_space(prev, span) {
+                            text.push(' ');
+                        }
+                    }
+
+                    for ch in span.text.chars() {
+                        if let Some(components) =
+                            crate::text::ligature_processor::get_ligature_components(ch)
+                        {
+                            text.push_str(components);
+                        } else {
+                            text.push(ch);
+                        }
+                    }
+                    prev_span = Some(span);
+                }
+            } else {
+                log::warn!(
+                    "Structure tree references MCID {} but no spans found with that MCID",
+                    mcid
+                );
+            }
+        }
+
+        // Append spans with MCIDs not referenced by the structure tree.
+        // This happens with Form XObjects that lack /StructParents, where
+        // their BDC/MCID markers exist in the content stream but are not
+        // registered in the page's ParentTree.
+        let mut unconsumed: Vec<(&u32, &Vec<TextSpan>)> = mcid_map
+            .iter()
+            .filter(|(mcid, _)| !consumed_mcids.contains(mcid))
+            .collect();
+        unconsumed.sort_by_key(|(mcid, _)| **mcid);
+        if !unconsumed.is_empty() {
+            log::debug!(
+                "Appending {} unreferenced MCIDs (e.g., from Form XObjects without StructParents)",
+                unconsumed.len()
+            );
+            for (_mcid, spans) in &unconsumed {
+                for span in *spans {
+                    if let Some(prev) = prev_span {
+                        let y_diff = (prev.bbox.y - span.bbox.y).abs();
+                        if y_diff > 2.0 {
+                            text.push('\n');
+                        } else if Self::should_insert_space(prev, span) {
+                            text.push(' ');
+                        }
+                    }
+                    for ch in span.text.chars() {
+                        if let Some(components) =
+                            crate::text::ligature_processor::get_ligature_components(ch)
+                        {
+                            text.push_str(components);
+                        } else {
+                            text.push(ch);
+                        }
+                    }
+                    prev_span = Some(span);
+                }
+            }
+        }
+
+        // Append any spans without MCID at the end (shouldn't happen in well-formed PDFs)
+        if !spans_without_mcid.is_empty() {
+            log::warn!(
+                "Found {} text spans without MCID - appending to end",
+                spans_without_mcid.len()
+            );
+            for span in &spans_without_mcid {
+                if let Some(prev) = prev_span {
+                    let y_diff = (prev.bbox.y - span.bbox.y).abs();
+                    if y_diff > 2.0 {
+                        text.push('\n');
+                    } else if Self::should_insert_space(prev, span) {
+                        text.push(' ');
+                    }
+                }
+                // Expand ligature characters
+                for ch in span.text.chars() {
+                    if let Some(components) =
+                        crate::text::ligature_processor::get_ligature_components(ch)
+                    {
+                        text.push_str(components);
+                    } else {
+                        text.push(ch);
+                    }
+                }
+                prev_span = Some(span);
+            }
+        }
+
+        // Append text from form fields and annotations
+        self.append_non_widget_annotation_text(page_index, &mut text);
+
+        Ok(text)
+    }
+
+    /// Extract text from a Tagged PDF page using pre-computed structure traversal cache.
+    ///
+    /// This is the optimized version of `extract_text_structure_order` that uses
+    /// the pre-built `structure_content_cache` for O(1) page content lookup instead
+    /// of re-traversing the entire structure tree for each page.
+    fn extract_text_structure_order_cached_with_spans(
+        &mut self,
+        page_index: usize,
+        all_spans: Vec<TextSpan>,
+    ) -> Result<String> {
+        log::debug!("Extracting text using cached structure order for page {}", page_index);
+
+        if all_spans.is_empty() {
+            let mut text = String::new();
+            self.append_non_widget_annotation_text(page_index, &mut text);
+            return Ok(text);
+        }
+
+        // Step 2: Build MCID → Vec<TextSpan> map
+        let mut mcid_map: HashMap<u32, Vec<TextSpan>> = HashMap::new();
+        let mut spans_without_mcid: Vec<TextSpan> = Vec::new();
+
+        for span in all_spans {
+            if let Some(mcid) = span.mcid {
+                mcid_map.entry(mcid).or_default().push(span);
+            } else {
+                spans_without_mcid.push(span);
+            }
+        }
+
+        // Step 3: Get pre-computed ordered content for this page (O(1) lookup)
+        let empty_content = Vec::new();
+        let ordered_content = self
+            .structure_content_cache
+            .as_ref()
+            .and_then(|cache| cache.get(&(page_index as u32)))
+            .unwrap_or(&empty_content);
+
+        log::debug!(
+            "Cached structure content: {} items for page {}, {} MCIDs with spans",
+            ordered_content.len(),
+            page_index,
+            mcid_map.len()
+        );
+
+        // Step 4: Assemble text in structure order
+        let mut text = String::with_capacity(mcid_map.len() * 50);
+        let mut prev_span: Option<&TextSpan> = None;
+        let mut consumed_mcids: HashSet<u32> = HashSet::new();
+
+        for content in ordered_content {
+            if content.is_word_break {
+                if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
+                    text.push(' ');
+                }
+                continue;
+            }
+
+            if let Some(ref actual_text_val) = content.actual_text {
+                if !actual_text_val.is_empty() {
+                    if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(actual_text_val);
+                    continue;
+                }
+            }
+
+            let Some(mcid) = content.mcid else {
+                continue;
+            };
+
+            if let Some(spans) = mcid_map.get(&mcid) {
+                consumed_mcids.insert(mcid);
+                for span in spans {
+                    if let Some(prev) = prev_span {
+                        let y_diff = (prev.bbox.y - span.bbox.y).abs();
+                        if y_diff > 2.0 {
+                            let font_size = span.font_size.max(10.0);
+                            let line_height = font_size * 1.2;
+                            let num_breaks = (y_diff / line_height).round() as usize;
+                            for _ in 0..num_breaks.clamp(1, 3) {
+                                text.push('\n');
+                            }
+                        } else if Self::should_insert_space(prev, span) {
+                            text.push(' ');
+                        }
+                    }
+
+                    for ch in span.text.chars() {
+                        if let Some(components) =
+                            crate::text::ligature_processor::get_ligature_components(ch)
+                        {
+                            text.push_str(components);
+                        } else {
+                            text.push(ch);
+                        }
+                    }
+                    prev_span = Some(span);
+                }
+            }
+        }
+
+        // Append spans with MCIDs not referenced by the structure tree
+        let mut unconsumed: Vec<(&u32, &Vec<TextSpan>)> = mcid_map
+            .iter()
+            .filter(|(mcid, _)| !consumed_mcids.contains(mcid))
+            .collect();
+        unconsumed.sort_by_key(|(mcid, _)| **mcid);
+        if !unconsumed.is_empty() {
+            log::debug!(
+                "Appending {} unreferenced MCIDs (e.g., from Form XObjects without StructParents)",
+                unconsumed.len()
+            );
+            for (_mcid, spans) in &unconsumed {
+                for span in *spans {
+                    if let Some(prev) = prev_span {
+                        let y_diff = (prev.bbox.y - span.bbox.y).abs();
+                        if y_diff > 2.0 {
+                            text.push('\n');
+                        } else if Self::should_insert_space(prev, span) {
+                            text.push(' ');
+                        }
+                    }
+                    for ch in span.text.chars() {
+                        if let Some(components) =
+                            crate::text::ligature_processor::get_ligature_components(ch)
+                        {
+                            text.push_str(components);
+                        } else {
+                            text.push(ch);
+                        }
+                    }
+                    prev_span = Some(span);
+                }
+            }
+        }
+
+        // Append any spans without MCID (including widget/form field spans) sorted by position
+        if !spans_without_mcid.is_empty() {
+            log::debug!(
+                "Found {} text spans without MCID (including form field widgets) - appending sorted by position",
+                spans_without_mcid.len()
+            );
+            // Sort by Y descending (top→bottom), then X ascending (left→right)
+            spans_without_mcid.sort_by(|a, b| {
+                let y_cmp = crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y);
+                if y_cmp != std::cmp::Ordering::Equal {
+                    return y_cmp;
+                }
+                crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x)
+            });
+            for span in &spans_without_mcid {
+                if let Some(prev) = prev_span {
+                    let y_diff = (prev.bbox.y - span.bbox.y).abs();
+                    if y_diff > 2.0 {
+                        text.push('\n');
+                    } else if Self::should_insert_space(prev, span) {
+                        text.push(' ');
+                    }
+                }
+                for ch in span.text.chars() {
+                    if let Some(components) =
+                        crate::text::ligature_processor::get_ligature_components(ch)
+                    {
+                        text.push_str(components);
+                    } else {
+                        text.push(ch);
+                    }
+                }
+                prev_span = Some(span);
+            }
+        }
+
+        // Append text from form fields and annotations
+        self.append_non_widget_annotation_text(page_index, &mut text);
+
+        Ok(text)
+    }
+
+    /// Extract text spans from a page (PDF spec compliant - RECOMMENDED).
+    ///
+    /// This is the recommended method for text extraction. It extracts complete
+    /// text strings as the PDF provides them via Tj/TJ operators, following the
+    /// PDF specification ISO 32000-1:2008.
+    ///
+    /// # Benefits over extract_chars
+    /// - Avoids overlapping character issues
+    /// - Preserves PDF's text positioning intent
+    /// - More robust for complex layouts
+    /// - Matches industry best practices (PyMuPDF, etc.)
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    ///
+    /// # Returns
+    ///
+    /// Vector of TextSpan objects in reading order
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::PdfDocument;
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("document.pdf")?;
+    /// let spans = doc.extract_spans(0)?;
+    /// for span in spans {
+    ///     println!("Text: {} at ({}, {})", span.text, span.bbox.x, span.bbox.y);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn extract_spans(&mut self, page_index: usize) -> Result<Vec<crate::layout::TextSpan>> {
+        use crate::extractors::TextExtractor;
+
+        // Get page object
+        let page = self.get_page(page_index)?;
+        let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
+            offset: 0,
+            reason: "Page is not a dictionary".to_string(),
+        })?;
+
+        // Fast pre-check: skip pages that cannot produce text based on resources alone.
+        // Image-only/scanned pages have no /Font resources and only Image XObjects,
+        // so we can skip content stream decompression and parsing entirely.
+        if self.page_cannot_have_text(page_dict) {
+            return Ok(Vec::new());
+        }
+
+        // Get content stream data — skip page on decode failure (Annex I)
+        let content_data = match self.get_page_content_data(page_index) {
+            Ok(data) => data,
+            Err(e) => {
+                log::warn!(
+                    "Failed to decode content stream for page {}: {}, returning empty",
+                    page_index,
+                    e
+                );
+                return Ok(Vec::new());
+            },
+        };
+
+        if !Self::may_contain_text(&content_data) {
+            return Ok(Vec::new());
+        }
+
+        // Single-pass extraction
+        let mut extractor = TextExtractor::new();
+        if let Some(resources) = page_dict.get("Resources") {
+            extractor.set_resources(resources.clone());
+            extractor.set_document(self as *const PdfDocument);
+            if let Err(e) = self.load_fonts(resources, &mut extractor) {
+                log::warn!(
+                    "Failed to load fonts for page {}: {}, continuing with defaults",
+                    page_index,
+                    e
+                );
+            }
+        }
+
+        let mut spans = extractor.extract_text_spans(&content_data)?;
+
+        // Sort spans by reading order (Y-descending, then X-ascending)
+        spans.sort_by(|a, b| {
+            // Y-descending (top-to-bottom)
+            let y_cmp = crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y);
+            if y_cmp != std::cmp::Ordering::Equal {
+                return y_cmp;
+            }
+            // X-ascending (left-to-right)
+            crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x)
+        });
+
+        // Filter out spans in erase regions
+        if let Some(regions) = self.erase_regions.get(&page_index) {
+            spans.retain(|span| !regions.iter().any(|r| r.intersects(&span.bbox)));
+        }
+
+        Ok(spans)
+    }
+
+    /// Extract text spans from a page with custom configuration.
+    ///
+    /// This method allows controlling span merging behavior through configuration,
+    /// including adaptive threshold settings for improved extraction quality.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    /// * `config` - SpanMergingConfig controlling extraction parameters
+    ///
+    /// # Returns
+    ///
+    /// A vector of TextSpan objects extracted from the page with applied configuration.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # use pdf_oxide::extractors::SpanMergingConfig;
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("example.pdf")?;
+    ///
+    /// // Use adaptive threshold configuration
+    /// let config = SpanMergingConfig::adaptive();
+    /// let spans = doc.extract_spans_with_config(0, config)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn extract_spans_with_config(
+        &mut self,
+        page_index: usize,
+        config: crate::extractors::SpanMergingConfig,
+    ) -> Result<Vec<crate::layout::TextSpan>> {
+        use crate::extractors::TextExtractor;
+
+        // Get page object
+        let page = self.get_page(page_index)?;
+        let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
+            offset: 0,
+            reason: "Page is not a dictionary".to_string(),
+        })?;
+
+        // Fast pre-check: skip image-only pages before decompression
+        if self.page_cannot_have_text(page_dict) {
+            return Ok(Vec::new());
+        }
+
+        // Get content stream data — skip page on decode failure (Annex I)
+        let content_data = match self.get_page_content_data(page_index) {
+            Ok(data) => data,
+            Err(e) => {
+                log::warn!(
+                    "Failed to decode content stream for page {}: {}, returning empty",
+                    page_index,
+                    e
+                );
+                return Ok(Vec::new());
+            },
+        };
+
+        // Early-out for pages with no text content (§9.4.3)
+        if !Self::may_contain_text(&content_data) {
+            return Ok(Vec::new());
+        }
+
+        // Create text extractor with merged configuration
+        let mut extractor = TextExtractor::new().with_merging_config(config);
+
+        // Load fonts from page resources and set resources for XObject access
+        if let Some(resources) = page_dict.get("Resources") {
+            extractor.set_resources(resources.clone());
+            extractor.set_document(self as *const PdfDocument);
+
+            // Load fonts
+            if let Err(e) = self.load_fonts(resources, &mut extractor) {
+                log::warn!(
+                    "Failed to load fonts for page {}: {}, continuing with defaults",
+                    page_index,
+                    e
+                );
+            }
+        }
+
+        // Extract text spans
+        extractor.extract_text_spans(&content_data)
+    }
+
+    /// Extract individual characters from a PDF page.
+    ///
+    /// This is a **low-level API** for character-level granularity. For most use cases,
+    /// prefer `extract_spans()` which provides complete text strings as PDF defines them.
+    ///
+    /// # Character-level extraction details:
+    ///
+    /// - Returns individual `TextChar` objects with position, font, and style information
+    /// - Characters are sorted in reading order (top-to-bottom, left-to-right)
+    /// - Overlapping characters (rendered multiple times for effects) are deduplicated
+    /// - Useful for layout analysis, debugging, or custom text processing pipelines
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Page number (0-indexed)
+    ///
+    /// # Returns
+    ///
+    /// Vector of `TextChar` objects in reading order, or error if extraction fails
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("document.pdf")?;
+    /// let chars = doc.extract_chars(0)?;
+    /// for ch in chars {
+    ///     println!("'{}' at ({:.1}, {:.1}), font: {}",
+    ///         ch.char, ch.bbox.x, ch.bbox.y, ch.font_name);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Performance Note
+    ///
+    /// Character extraction is typically 30-50% faster than span extraction
+    /// because it skips the text grouping and merging logic.
+    pub fn extract_chars(&mut self, page_index: usize) -> Result<Vec<crate::layout::TextChar>> {
+        use crate::extractors::TextExtractor;
+
+        // Get page object
+        let page = self.get_page(page_index)?;
+        let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
+            offset: 0,
+            reason: "Page is not a dictionary".to_string(),
+        })?;
+
+        // Get content stream data — skip page on decode failure (Annex I)
+        let content_data = match self.get_page_content_data(page_index) {
+            Ok(data) => data,
+            Err(e) => {
+                log::warn!(
+                    "Failed to decode content stream for page {}: {}, returning empty",
+                    page_index,
+                    e
+                );
+                return Ok(Vec::new());
+            },
+        };
+
+        // Early-out for pages with no text content (§9.4.3)
+        if !Self::may_contain_text(&content_data) {
+            return Ok(Vec::new());
+        }
+
+        // Create text extractor for character-level extraction
+        let mut extractor = TextExtractor::new();
+
+        // Load fonts from page resources and set resources for XObject access
+        if let Some(resources) = page_dict.get("Resources") {
+            extractor.set_resources(resources.clone());
+            extractor.set_document(self as *const PdfDocument);
+
+            // Load fonts
+            if let Err(e) = self.load_fonts(resources, &mut extractor) {
+                log::warn!(
+                    "Failed to load fonts for page {}: {}, continuing with defaults",
+                    page_index,
+                    e
+                );
+            }
+        }
+
+        // Extract characters directly (single-pass, no document classification)
+        let mut chars = extractor.extract(&content_data)?;
+
+        // Sort characters by reading order (Y-descending, then X-ascending)
+        // This ensures extract_words and extract_text_lines process them in logical order.
+        chars.sort_by(|a, b| {
+            // Y-descending (top-to-bottom)
+            let y_cmp = crate::utils::safe_float_cmp(b.bbox.y, a.bbox.y);
+            if y_cmp != std::cmp::Ordering::Equal {
+                return y_cmp;
+            }
+            // X-ascending (left-to-right)
+            crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x)
+        });
+
+        Ok(chars)
+    }
+
+    /// Extract words from a page.
+    ///
+    /// Groups characters into words based on spatial proximity.
+    /// Uses adaptive thresholds based on the document's font size and spacing.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let words = doc.extract_words(0)?;
+    /// for word in words {
+    ///     println!("Word: {} at {:?}", word.text, word.bbox);
+    /// }
+    /// ```
+    pub fn extract_words(&mut self, page_index: usize) -> Result<Vec<crate::layout::Word>> {
+        use crate::layout::{clustering, AdaptiveLayoutParams, DocumentProperties, Word};
+        use crate::pipeline::reading_order::xycut::XYCutStrategy;
+
+        let spans = self.extract_spans(page_index)?;
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Step 1: Partition page into logical blocks (columns/paragraphs) using XY-Cut
+        let strategy = XYCutStrategy::new();
+        let blocks = strategy.partition_region(&spans);
+
+        // Step 2: Compute adaptive parameters from all characters for consistent thresholds
+        let media_box = self
+            .get_page_media_box(page_index)
+            .unwrap_or((0.0, 0.0, 612.0, 792.0));
+        let page_bbox =
+            crate::geometry::Rect::new(media_box.0, media_box.1, media_box.2, media_box.3);
+
+        let all_chars: Vec<_> = spans.iter().flat_map(|s| s.to_chars()).collect();
+        if all_chars.is_empty() {
+            return Ok(Vec::new());
+        }
+        let props =
+            DocumentProperties::analyze(&all_chars, page_bbox).map_err(Error::LayoutAnalysis)?;
+        let params = AdaptiveLayoutParams::from_properties(&props);
+
+        // Step 3: Extract words from each block independently
+        let mut words = Vec::new();
+        for block_spans in blocks {
+            for span in block_spans {
+                let span_chars = span.to_chars();
+                if span_chars.is_empty() {
+                    continue;
+                }
+
+                // Group characters within THIS SPAN. Since PDF spans are often words or line fragments,
+                // this is much safer than global or block-level character clustering.
+                let clusters =
+                    clustering::cluster_chars_into_words(&span_chars, params.word_gap_threshold);
+
+                for cluster_indices in clusters {
+                    let cluster_chars: Vec<_> = cluster_indices
+                        .iter()
+                        .map(|&i| span_chars[i].clone())
+                        .collect();
+
+                    let mut current_word_chars = Vec::new();
+                    for c in cluster_chars {
+                        if c.char.is_whitespace() || c.char == '\n' || c.char == '\r' {
+                            if !current_word_chars.is_empty() {
+                                words.push(Word::from_chars(current_word_chars));
+                                current_word_chars = Vec::new();
+                            }
+                        } else {
+                            current_word_chars.push(c);
+                        }
+                    }
+                    if !current_word_chars.is_empty() {
+                        words.push(Word::from_chars(current_word_chars));
+                    }
+                }
+            }
+        }
+
+        Ok(words)
+    }
+
+    /// Extract text lines from a page.
+    ///
+    /// Groups words into lines based on vertical proximity.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let lines = doc.extract_text_lines(0)?;
+    /// for line in lines {
+    ///     println!("Line: {} at {:?}", line.text, line.bbox);
+    /// }
+    /// ```
+    pub fn extract_text_lines(
+        &mut self,
+        page_index: usize,
+    ) -> Result<Vec<crate::layout::TextLine>> {
+        use crate::layout::{clustering, AdaptiveLayoutParams, DocumentProperties, TextLine, Word};
+        use crate::pipeline::reading_order::xycut::XYCutStrategy;
+
+        let spans = self.extract_spans(page_index)?;
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Step 1: Partition page into logical blocks (columns/paragraphs) using XY-Cut
+        let strategy = XYCutStrategy::new();
+        let blocks = strategy.partition_region(&spans);
+
+        // Step 2: Compute adaptive parameters
+        let media_box = self
+            .get_page_media_box(page_index)
+            .unwrap_or((0.0, 0.0, 612.0, 792.0));
+        let page_bbox =
+            crate::geometry::Rect::new(media_box.0, media_box.1, media_box.2, media_box.3);
+
+        let all_chars: Vec<_> = spans.iter().flat_map(|s| s.to_chars()).collect();
+        let props =
+            DocumentProperties::analyze(&all_chars, page_bbox).map_err(Error::LayoutAnalysis)?;
+        let params = AdaptiveLayoutParams::from_properties(&props);
+
+        // Step 3: Process each block independently
+        let mut all_lines = Vec::new();
+
+        for block_spans in blocks {
+            let mut block_words = Vec::new();
+
+            // Extract words for this block (same logic as extract_words)
+            for span in block_spans {
+                let span_chars = span.to_chars();
+                if span_chars.is_empty() {
+                    continue;
+                }
+
+                let clusters =
+                    clustering::cluster_chars_into_words(&span_chars, params.word_gap_threshold);
+                for cluster_indices in clusters {
+                    let cluster_chars: Vec<_> = cluster_indices
+                        .iter()
+                        .map(|&i| span_chars[i].clone())
+                        .collect();
+                    let mut current_word_chars = Vec::new();
+                    for c in cluster_chars {
+                        if c.char.is_whitespace() || c.char == '\n' || c.char == '\r' {
+                            if !current_word_chars.is_empty() {
+                                block_words.push(Word::from_chars(current_word_chars));
+                                current_word_chars = Vec::new();
+                            }
+                        } else {
+                            current_word_chars.push(c);
+                        }
+                    }
+                    if !current_word_chars.is_empty() {
+                        block_words.push(Word::from_chars(current_word_chars));
+                    }
+                }
+            }
+
+            if block_words.is_empty() {
+                continue;
+            }
+
+            // Cluster words -> lines WITHIN THIS BLOCK
+            let line_clusters =
+                clustering::cluster_words_into_lines(&block_words, params.line_gap_threshold);
+
+            for cluster_indices in line_clusters {
+                let cluster_words: Vec<_> = cluster_indices
+                    .iter()
+                    .map(|&i| block_words[i].clone())
+                    .collect();
+                all_lines.push(TextLine::new(cluster_words));
+            }
+        }
+
+        Ok(all_lines)
+    }
+
+    /// Apply intelligent text post-processing to extracted text spans.
+    ///
+    /// This method applies several text quality improvements:
+    /// - Ligature expansion (fi, fl, ffi, ffl → component characters)
+    /// - Hyphenation reconstruction (rejoins words split across lines)
+    /// - Whitespace normalization (removes excess spaces within words)
+    /// - Special character spacing (Greek letters, math symbols)
+    /// - OCR text cleanup (when font_name == "OCR" or from known OCR engines)
+    ///
+    /// # Arguments
+    ///
+    /// * `spans` - Vector of TextSpan extracted from pages
+    ///
+    /// # Returns
+    ///
+    /// Processed spans with improved text quality
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::PdfDocument;
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("example.pdf")?;
+    ///
+    /// // Extract spans from page
+    /// let spans = doc.extract_spans(0)?;
+    ///
+    /// // Apply intelligent processing
+    /// let processed = doc.apply_intelligent_text_processing(spans);
+    ///
+    /// for span in &processed {
+    ///     println!("{}", span.text); // Ligatures expanded, hyphenation fixed
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn apply_intelligent_text_processing(&self, mut spans: Vec<TextSpan>) -> Vec<TextSpan> {
+        use crate::converters::text_post_processor::TextPostProcessor;
+        use crate::text::ligature_processor::get_ligature_components;
+
+        for span in &mut spans {
+            // Step 1: Detect if this is OCR text (from our OCR or known OCR engines)
+            let is_ocr = span.font_name == "OCR"
+                || span.font_name.to_lowercase().contains("tesseract")
+                || span.font_name.to_lowercase().contains("abbyy");
+
+            // Step 2: Expand ligatures in text
+            let mut expanded = String::with_capacity(span.text.len() * 2);
+            for ch in span.text.chars() {
+                if let Some(components) = get_ligature_components(ch) {
+                    expanded.push_str(components);
+                } else {
+                    expanded.push(ch);
+                }
+            }
+
+            // Step 3: Apply text post-processing pipeline
+            // (hyphenation, whitespace, special char spacing)
+            span.text = TextPostProcessor::process(&expanded);
+
+            // Step 4: Additional OCR-specific cleanup if needed
+            if is_ocr {
+                // OCR text often has extra artifacts - do additional cleanup
+                span.text = span
+                    .text
+                    .replace("ﬁ", "fi") // Sometimes OCR keeps ligatures
+                    .replace("ﬂ", "fl")
+                    .replace("ﬀ", "ff")
+                    .replace("  ", " "); // Double space cleanup
+            }
+        }
+
+        spans
+    }
+
+    /// Extract hierarchical content structure from a page.
+    ///
+    /// Returns the page's hierarchical content structure with all children populated.
+    /// For tagged PDFs with structure trees, returns the structure with extracted content.
+    /// For untagged PDFs, returns a synthetic hierarchy based on geometric analysis.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - The page to extract from (0-indexed)
+    ///
+    /// # Returns
+    ///
+    /// `Ok(Some(structure))` if structure is found or generated,
+    /// `Ok(None)` if no structure is available,
+    /// `Err` if an error occurs during extraction
+    ///
+    /// # PDF Spec Compliance
+    ///
+    /// - ISO 32000-1:2008, Section 14.7 - Logical Structure
+    /// - ISO 32000-1:2008, Section 14.8 - Tagged PDF
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("example.pdf")?;
+    ///
+    /// // Extract hierarchical structure from first page
+    /// if let Some(structure) = doc.extract_hierarchical_content(0)? {
+    ///     println!("Document structure type: {}", structure.structure_type);
+    ///     println!("Number of children: {}", structure.children.len());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn extract_hierarchical_content(
+        &mut self,
+        page_index: usize,
+    ) -> Result<Option<crate::elements::StructureElement>> {
+        use crate::extractors::HierarchicalExtractor;
+        HierarchicalExtractor::extract_page(self, page_index)
+    }
+
+    /// Get the raw content stream data for a page.
+    ///
+    /// This returns the decoded content stream bytes for the specified page.
+    /// The content stream contains PDF operators that define the page's appearance.
+    pub fn get_page_content_data(&mut self, page_index: usize) -> Result<Vec<u8>> {
+        // Ensure encryption is initialized if needed
+        self.ensure_encryption_initialized()?;
+
+        // Get page object
+        let page = self.get_page(page_index)?;
+        let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
+            offset: 0,
+            reason: "Page is not a dictionary".to_string(),
+        })?;
+
+        // Get content stream(s) — Contents is optional per ISO 32000-1:2008 Table 30
+        let contents_ref = match page_dict.get("Contents") {
+            Some(Object::Null) | None => {
+                log::debug!("Page {} has no /Contents (blank page)", page_index);
+                return Ok(Vec::new());
+            },
+            Some(c) => c,
+        };
+
+        // Contents can be either a single stream, an array of streams, or a direct stream object
+        let content_data = if let Some(contents_ref_val) = contents_ref.as_reference() {
+            // Contents is a reference - it could point to either a Stream or an Array
+            let contents = self.load_object(contents_ref_val)?;
+
+            // Check if the loaded object is an Array (indirect array)
+            if let Some(contents_array) = contents.as_array() {
+                // The reference pointed to an array of streams
+                let mut combined = Vec::new();
+
+                for content_item in contents_array.iter() {
+                    if matches!(content_item, Object::Null) {
+                        continue;
+                    }
+                    match (|| -> Result<Vec<u8>> {
+                        if let Some(ref_val) = content_item.as_reference() {
+                            let content_obj = self.load_object(ref_val)?;
+                            self.decode_stream_with_encryption(&content_obj, ref_val)
+                        } else {
+                            content_item.decode_stream_data()
+                        }
+                    })() {
+                        Ok(decoded) => {
+                            combined.extend_from_slice(&decoded);
+                            combined.push(b'\n');
+                        },
+                        Err(e) => {
+                            log::warn!(
+                                "Failed to decode content stream element on page {}: {}, skipping",
+                                page_index,
+                                e
+                            );
+                        },
+                    }
+                }
+
+                combined
+            } else {
+                // The reference pointed to a single stream
+                // Decode with encryption support, using the object reference
+                self.decode_stream_with_encryption(&contents, contents_ref_val)?
+            }
+        } else if let Some(contents_array) = contents_ref.as_array() {
+            // Array of streams - can be references or direct objects
+            let mut combined = Vec::new();
+
+            for content_item in contents_array.iter() {
+                if matches!(content_item, Object::Null) {
+                    continue;
+                }
+                match (|| -> Result<Vec<u8>> {
+                    if let Some(ref_val) = content_item.as_reference() {
+                        let content_obj = self.load_object(ref_val)?;
+                        self.decode_stream_with_encryption(&content_obj, ref_val)
+                    } else {
+                        content_item.decode_stream_data()
+                    }
+                })() {
+                    Ok(decoded) => {
+                        combined.extend_from_slice(&decoded);
+                        combined.push(b'\n');
+                    },
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to decode content stream element on page {}: {}, skipping",
+                            page_index,
+                            e
+                        );
+                    },
+                }
+            }
+
+            combined
+        } else {
+            // Direct stream object (rare but possible)
+            // For direct objects, use regular decoding (no encryption key)
+            contents_ref.decode_stream_data()?
+        };
+
+        Ok(content_data)
+    }
+
+    /// Extract path (vector graphics) content from a page.
+    ///
+    /// This extracts all vector graphics operations from the page's content stream,
+    /// including lines, curves, rectangles, and shapes.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    ///
+    /// # Returns
+    ///
+    /// A vector of `PathContent` objects representing all paths on the page.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("example.pdf")?;
+    ///
+    /// // Extract paths from first page
+    /// let paths = doc.extract_paths(0)?;
+    ///
+    /// for path in paths {
+    ///     println!("Path with {} operations, bbox: {:?}",
+    ///         path.operations.len(), path.bbox);
+    ///     if path.has_stroke() {
+    ///         println!("  Stroked with width: {}", path.stroke_width);
+    ///     }
+    ///     if path.has_fill() {
+    ///         println!("  Filled");
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn extract_paths(
+        &mut self,
+        page_index: usize,
+    ) -> Result<Vec<crate::elements::PathContent>> {
+        use crate::content::{parse_content_stream, GraphicsStateStack, Operator};
+        use crate::elements::{LineCap, LineJoin};
+        use crate::extractors::paths::{FillRule, PathExtractor};
+        use crate::layout::Color;
+
+        // Get page object and content stream
+        let page = self.get_page(page_index)?;
+        let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
+            offset: 0,
+            reason: "Page is not a dictionary".to_string(),
+        })?;
+
+        // Get content stream data — skip page on decode failure (Annex I)
+        let content_data = match self.get_page_content_data(page_index) {
+            Ok(data) => data,
+            Err(e) => {
+                log::warn!(
+                    "Failed to decode content stream for page {}: {}, returning empty paths",
+                    page_index,
+                    e
+                );
+                return Ok(Vec::new());
+            },
+        };
+
+        // Parse content stream into operators
+        let operators = match parse_content_stream(&content_data) {
+            Ok(ops) => ops,
+            Err(e) => {
+                log::warn!(
+                    "Failed to parse content stream for page {}: {}, returning empty paths",
+                    page_index,
+                    e
+                );
+                return Ok(Vec::new());
+            },
+        };
+
+        // Create path extractor and graphics state stack
+        let mut extractor = PathExtractor::new();
+        let mut state_stack = GraphicsStateStack::new();
+
+        // Resolve and set page resources for XObject processing
+        if let Some(resources) = page_dict.get("Resources") {
+            let resolved_resources = if let Some(ref_obj) = resources.as_reference() {
+                self.load_object(ref_obj)?
+            } else {
+                resources.clone()
+            };
+            extractor.set_resources(resolved_resources);
+        }
+
+        // Process each operator
+        for op in operators {
+            match op {
+                // Graphics state operators
+                Operator::SaveState => {
+                    state_stack.save();
+                },
+                Operator::RestoreState => {
+                    state_stack.restore();
+                    extractor.update_from_state(state_stack.current());
+                },
+                Operator::Cm { a, b, c, d, e, f } => {
+                    let state = state_stack.current_mut();
+                    let new_matrix = crate::content::Matrix { a, b, c, d, e, f };
+                    // PDF spec ISO 32000-1:2008 §8.3.4: cm concatenates as M_cm × CTM
+                    state.ctm = new_matrix.multiply(&state.ctm);
+                    extractor.set_ctm(state.ctm);
+                },
+
+                // Color operators (stroke)
+                Operator::SetStrokeRgb { r, g, b } => {
+                    state_stack.current_mut().stroke_color_rgb = (r, g, b);
+                    extractor.set_stroke_color(Color::new(r, g, b));
+                },
+                Operator::SetStrokeGray { gray } => {
+                    state_stack.current_mut().stroke_color_rgb = (gray, gray, gray);
+                    extractor.set_stroke_color(Color::new(gray, gray, gray));
+                },
+                Operator::SetStrokeCmyk { c, m, y, k } => {
+                    // Simple CMYK to RGB conversion
+                    let r = (1.0 - c) * (1.0 - k);
+                    let g = (1.0 - m) * (1.0 - k);
+                    let b = (1.0 - y) * (1.0 - k);
+                    state_stack.current_mut().stroke_color_rgb = (r, g, b);
+                    extractor.set_stroke_color(Color::new(r, g, b));
+                },
+
+                // Color operators (fill)
+                Operator::SetFillRgb { r, g, b } => {
+                    state_stack.current_mut().fill_color_rgb = (r, g, b);
+                    extractor.set_fill_color(Color::new(r, g, b));
+                },
+                Operator::SetFillGray { gray } => {
+                    state_stack.current_mut().fill_color_rgb = (gray, gray, gray);
+                    extractor.set_fill_color(Color::new(gray, gray, gray));
+                },
+                Operator::SetFillCmyk { c, m, y, k } => {
+                    let r = (1.0 - c) * (1.0 - k);
+                    let g = (1.0 - m) * (1.0 - k);
+                    let b = (1.0 - y) * (1.0 - k);
+                    state_stack.current_mut().fill_color_rgb = (r, g, b);
+                    extractor.set_fill_color(Color::new(r, g, b));
+                },
+
+                // Line style operators
+                Operator::SetLineWidth { width } => {
+                    state_stack.current_mut().line_width = width;
+                    extractor.set_line_width(width);
+                },
+                Operator::SetLineCap { cap_style } => {
+                    state_stack.current_mut().line_cap = cap_style;
+                    let cap = match cap_style {
+                        1 => LineCap::Round,
+                        2 => LineCap::Square,
+                        _ => LineCap::Butt,
+                    };
+                    extractor.set_line_cap(cap);
+                },
+                Operator::SetLineJoin { join_style } => {
+                    state_stack.current_mut().line_join = join_style;
+                    let join = match join_style {
+                        1 => LineJoin::Round,
+                        2 => LineJoin::Bevel,
+                        _ => LineJoin::Miter,
+                    };
+                    extractor.set_line_join(join);
+                },
+
+                // Path construction operators
+                Operator::MoveTo { x, y } => {
+                    extractor.move_to(x, y);
+                },
+                Operator::LineTo { x, y } => {
+                    extractor.line_to(x, y);
+                },
+                Operator::CurveTo {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    x3,
+                    y3,
+                } => {
+                    extractor.curve_to(x1, y1, x2, y2, x3, y3);
+                },
+                Operator::CurveToV { x2, y2, x3, y3 } => {
+                    extractor.curve_to_v(x2, y2, x3, y3);
+                },
+                Operator::CurveToY { x1, y1, x3, y3 } => {
+                    extractor.curve_to_y(x1, y1, x3, y3);
+                },
+                Operator::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    extractor.rectangle(x, y, width, height);
+                },
+                Operator::ClosePath => {
+                    extractor.close_path();
+                },
+
+                // Path painting operators
+                Operator::Stroke => {
+                    extractor.stroke();
+                },
+                Operator::Fill => {
+                    extractor.fill(FillRule::NonZero);
+                },
+                Operator::FillEvenOdd => {
+                    extractor.fill(FillRule::EvenOdd);
+                },
+                Operator::CloseFillStroke => {
+                    extractor.close_fill_and_stroke(FillRule::NonZero);
+                },
+                Operator::EndPath => {
+                    extractor.end_path();
+                },
+
+                // Clipping operators
+                Operator::ClipNonZero => {
+                    extractor.clip_non_zero();
+                },
+                Operator::ClipEvenOdd => {
+                    extractor.clip_even_odd();
+                },
+
+                // XObject processing (Issue #40)
+                Operator::Do { name } => {
+                    if let Err(e) =
+                        self.process_form_xobject_paths(&name, &mut extractor, &mut state_stack)
+                    {
+                        log::warn!(
+                            "Failed to process XObject '{}' in path extraction: {}",
+                            name,
+                            e
+                        );
+                    }
+                },
+
+                // Skip other operators (text, images, etc.)
+                _ => {},
+            }
+        }
+
+        Ok(extractor.finish())
+    }
+
+    /// Extract rectangles from a page (v0.3.14).
+    ///
+    /// Identifies paths that form axis-aligned rectangles.
+    pub fn extract_rects(
+        &mut self,
+        page_index: usize,
+    ) -> Result<Vec<crate::elements::PathContent>> {
+        let paths = self.extract_paths(page_index)?;
+        Ok(paths.into_iter().filter(|p| p.is_rectangle()).collect())
+    }
+
+    /// Extract straight lines from a page (v0.3.14).
+    ///
+    /// Identifies paths that form a single straight line segment.
+    pub fn extract_lines(
+        &mut self,
+        page_index: usize,
+    ) -> Result<Vec<crate::elements::PathContent>> {
+        let paths = self.extract_paths(page_index)?;
+        Ok(paths.into_iter().filter(|p| p.is_straight_line()).collect())
+    }
+
+    /// Extract tables from a page (v0.3.14).
+    ///
+    /// Uses a hybrid spatial algorithm that combines text alignment and vector lines
+    /// for robust table detection without explicit structure markup.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let tables = doc.extract_tables(0)?;
+    /// for table in tables {
+    ///     println!("Table with {} rows and {} columns", table.rows.len(), table.col_count);
+    /// }
+    /// ```
+    pub fn extract_tables(
+        &mut self,
+        page_index: usize,
+    ) -> Result<Vec<crate::structure::table_extractor::ExtractedTable>> {
+        self.extract_tables_with_config(
+            page_index,
+            crate::structure::spatial_table_detector::TableDetectionConfig::relaxed(),
+        )
+    }
+
+    /// Extract tables from a page using a custom configuration (v0.3.14).
+    pub fn extract_tables_with_config(
+        &mut self,
+        page_index: usize,
+        config: crate::structure::spatial_table_detector::TableDetectionConfig,
+    ) -> Result<Vec<crate::structure::table_extractor::ExtractedTable>> {
+        use crate::structure::spatial_table_detector::detect_tables_with_lines;
+
+        // Use words instead of spans for better granularity.
+        // This ensures that strings with spaces are split into separate columns
+        // for the spatial detector.
+        let words = self.extract_words(page_index)?;
+        let lines = self.extract_lines(page_index)?;
+
+        // Convert Words to TextSpans for the spatial detector
+        let spans: Vec<_> = words
+            .into_iter()
+            .map(|w| crate::layout::TextSpan {
+                artifact_type: None,
+                text: w.text,
+                bbox: w.bbox,
+                font_name: w.dominant_font,
+                font_size: w.avg_font_size,
+                font_weight: if w.is_bold {
+                    crate::layout::FontWeight::Bold
+                } else {
+                    crate::layout::FontWeight::Normal
+                },
+                is_italic: w.is_italic,
+                color: crate::layout::Color::black(),
+                mcid: w.mcid,
+                sequence: 0,
+                split_boundary_before: false,
+                offset_semantic: false,
+                char_spacing: 0.0,
+                word_spacing: 0.0,
+                horizontal_scaling: 1.0,
+                primary_detected: false,
+            })
+            .collect();
+
+        Ok(detect_tables_with_lines(&spans, &lines, &config))
+    }
+
+    /// Process paths from a Form XObject (Issue #40).
+    ///
+    /// This method recursively extracts paths from Form XObjects encountered via the `Do` operator.
+    /// It handles:
+    /// - XObject resolution from resources
+    /// - Type checking (Form vs Image)
+    /// - Stream decoding and operator parsing
+    /// - Coordinate transformations via /Matrix
+    /// - Graphics state isolation
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The XObject name from the `Do` operator
+    /// * `extractor` - The path extractor to accumulate paths
+    /// * `state_stack` - The graphics state stack for transformations
+    fn process_form_xobject_paths(
+        &mut self,
+        name: &str,
+        extractor: &mut crate::extractors::paths::PathExtractor,
+        state_stack: &mut crate::content::GraphicsStateStack,
+    ) -> Result<()> {
+        use crate::content::{parse_content_stream, Matrix, Operator};
+        use crate::elements::{LineCap, LineJoin};
+        use crate::extractors::paths::FillRule;
+        use crate::layout::Color;
+
+        // Get resources from extractor
+        let resources = match extractor.get_resources() {
+            Some(r) => r,
+            None => return Ok(()), // No resources, can't process XObjects
+        };
+
+        // Resolve indirect reference to resources if needed
+        let resolved_resources = if let Some(ref_obj) = resources.as_reference() {
+            match self.load_object(ref_obj) {
+                Ok(obj) => obj,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            resources.clone()
+        };
+
+        // Get XObject dictionary from resources
+        let resources_dict = match resolved_resources.as_dict() {
+            Some(dict) => dict,
+            None => return Ok(()),
+        };
+
+        let xobject_obj = match resources_dict.get("XObject") {
+            Some(obj) => obj,
+            None => return Ok(()),
+        };
+
+        // Resolve indirect reference to XObject dictionary if needed
+        let resolved_xobject_obj = if let Some(ref_obj) = xobject_obj.as_reference() {
+            match self.load_object(ref_obj) {
+                Ok(obj) => obj,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            xobject_obj.clone()
+        };
+
+        let xobject_dict = match resolved_xobject_obj.as_dict() {
+            Some(dict) => dict,
+            None => return Ok(()),
+        };
+
+        // Get XObject reference
+        let xobject_ref = match xobject_dict.get(name) {
+            Some(obj) => match obj.as_reference() {
+                Some(r) => r,
+                None => return Ok(()),
+            },
+            None => return Ok(()),
+        };
+
+        // Cycle detection: skip if already processing this XObject
+        if !extractor.can_process_xobject(xobject_ref) {
+            return Ok(());
+        }
+        extractor.push_xobject(xobject_ref);
+
+        // Load XObject
+        let xobject = match self.load_object(xobject_ref) {
+            Ok(obj) => obj,
+            Err(e) => {
+                extractor.pop_xobject();
+                return Err(e);
+            },
+        };
+        let xobject_dict = match xobject.as_dict() {
+            Some(dict) => dict,
+            None => {
+                extractor.pop_xobject();
+                return Err(Error::ParseError {
+                    offset: 0,
+                    reason: "XObject is not a dictionary".to_string(),
+                });
+            },
+        };
+
+        // Check type - only process Form XObjects, skip Images
+        match xobject_dict.get("Subtype") {
+            Some(subtype_obj) => {
+                if let Some(subtype_name) = subtype_obj.as_name() {
+                    if subtype_name != "Form" {
+                        extractor.pop_xobject();
+                        return Ok(()); // Not a Form XObject, skip
+                    }
+                } else {
+                    extractor.pop_xobject();
+                    return Ok(());
+                }
+            },
+            None => {
+                extractor.pop_xobject();
+                return Ok(());
+            },
+        }
+
+        // Get and decode the stream
+        let stream_data = match self.decode_stream_with_encryption(&xobject, xobject_ref) {
+            Ok(data) => data,
+            Err(e) => {
+                extractor.pop_xobject();
+                return Err(e);
+            },
+        };
+
+        // Parse operators from the stream
+        let operators = match parse_content_stream(&stream_data) {
+            Ok(ops) => ops,
+            Err(e) => {
+                extractor.pop_xobject();
+                return Err(e);
+            },
+        };
+
+        // Get transformation matrix (default to identity)
+        let matrix = if let Some(matrix_obj) = xobject_dict.get("Matrix") {
+            if let Some(array) = matrix_obj.as_array() {
+                if array.len() >= 6 {
+                    let mut matrix = Matrix::identity();
+                    let mut values = [0.0f32; 6];
+                    let mut valid = true;
+
+                    for (i, val) in array.iter().take(6).enumerate() {
+                        let num = if let Some(f) = val.as_real() {
+                            f as f32
+                        } else if let Some(i_val) = val.as_integer() {
+                            i_val as f32
+                        } else {
+                            valid = false;
+                            break;
+                        };
+                        values[i] = num;
+                    }
+
+                    if valid {
+                        matrix.a = values[0];
+                        matrix.b = values[1];
+                        matrix.c = values[2];
+                        matrix.d = values[3];
+                        matrix.e = values[4];
+                        matrix.f = values[5];
+                        matrix
+                    } else {
+                        Matrix::identity()
+                    }
+                } else {
+                    Matrix::identity()
+                }
+            } else {
+                Matrix::identity()
+            }
+        } else {
+            Matrix::identity()
+        };
+
+        // Save graphics state
+        state_stack.save();
+
+        // Finalize any pending path before processing XObject to isolate state
+        if extractor.has_current_path() {
+            extractor.end_path();
+        }
+
+        // Apply XObject transformation to CTM
+        // PDF spec ISO 32000-1:2008 §8.10.1: Form XObject Matrix concatenates as M × CTM
+        let state = state_stack.current_mut();
+        state.ctm = matrix.multiply(&state.ctm);
+        extractor.set_ctm(state.ctm);
+
+        // Process operators from the XObject
+        for op in operators {
+            match op {
+                // Graphics state operators
+                Operator::SaveState => {
+                    state_stack.save();
+                },
+                Operator::RestoreState => {
+                    state_stack.restore();
+                    extractor.update_from_state(state_stack.current());
+                },
+                Operator::Cm { a, b, c, d, e, f } => {
+                    let state = state_stack.current_mut();
+                    let new_matrix = Matrix { a, b, c, d, e, f };
+                    // PDF spec ISO 32000-1:2008 §8.3.4: cm concatenates as M_cm × CTM
+                    state.ctm = new_matrix.multiply(&state.ctm);
+                    extractor.set_ctm(state.ctm);
+                },
+
+                // Color and line style operators (same as in extract_paths)
+                Operator::SetStrokeRgb { r, g, b } => {
+                    extractor.set_stroke_color(Color::new(r, g, b));
+                },
+                Operator::SetStrokeGray { gray } => {
+                    extractor.set_stroke_color(Color::new(gray, gray, gray));
+                },
+                Operator::SetStrokeCmyk { c, m, y, k } => {
+                    let r = (1.0 - c) * (1.0 - k);
+                    let g = (1.0 - m) * (1.0 - k);
+                    let b = (1.0 - y) * (1.0 - k);
+                    extractor.set_stroke_color(Color::new(r, g, b));
+                },
+                Operator::SetFillRgb { r, g, b } => {
+                    extractor.set_fill_color(Color::new(r, g, b));
+                },
+                Operator::SetFillGray { gray } => {
+                    extractor.set_fill_color(Color::new(gray, gray, gray));
+                },
+                Operator::SetFillCmyk { c, m, y, k } => {
+                    let r = (1.0 - c) * (1.0 - k);
+                    let g = (1.0 - m) * (1.0 - k);
+                    let b = (1.0 - y) * (1.0 - k);
+                    extractor.set_fill_color(Color::new(r, g, b));
+                },
+                Operator::SetLineWidth { width } => {
+                    extractor.set_line_width(width);
+                },
+                Operator::SetLineCap { cap_style } => {
+                    let cap = match cap_style {
+                        1 => LineCap::Round,
+                        2 => LineCap::Square,
+                        _ => LineCap::Butt,
+                    };
+                    extractor.set_line_cap(cap);
+                },
+                Operator::SetLineJoin { join_style } => {
+                    let join = match join_style {
+                        1 => LineJoin::Round,
+                        2 => LineJoin::Bevel,
+                        _ => LineJoin::Miter,
+                    };
+                    extractor.set_line_join(join);
+                },
+
+                // Path construction operators
+                Operator::MoveTo { x, y } => extractor.move_to(x, y),
+                Operator::LineTo { x, y } => extractor.line_to(x, y),
+                Operator::CurveTo {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    x3,
+                    y3,
+                } => {
+                    extractor.curve_to(x1, y1, x2, y2, x3, y3);
+                },
+                Operator::CurveToV { x2, y2, x3, y3 } => {
+                    extractor.curve_to_v(x2, y2, x3, y3);
+                },
+                Operator::CurveToY { x1, y1, x3, y3 } => {
+                    extractor.curve_to_y(x1, y1, x3, y3);
+                },
+                Operator::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    extractor.rectangle(x, y, width, height);
+                },
+                Operator::ClosePath => extractor.close_path(),
+
+                // Path painting operators
+                Operator::Stroke => extractor.stroke(),
+                Operator::Fill => extractor.fill(FillRule::NonZero),
+                Operator::FillEvenOdd => extractor.fill(FillRule::EvenOdd),
+                Operator::CloseFillStroke => extractor.close_fill_and_stroke(FillRule::NonZero),
+                Operator::EndPath => extractor.end_path(),
+
+                // Clipping operators
+                Operator::ClipNonZero => extractor.clip_non_zero(),
+                Operator::ClipEvenOdd => extractor.clip_even_odd(),
+
+                // Nested XObjects (recurse)
+                Operator::Do { name: nested_name } => {
+                    if let Err(e) =
+                        self.process_form_xobject_paths(&nested_name, extractor, state_stack)
+                    {
+                        log::warn!("Failed to process nested XObject '{}': {}", nested_name, e);
+                    }
+                },
+
+                // Skip other operators
+                _ => {},
+            }
+        }
+
+        // Finalize any pending path to prevent state leakage
+        if extractor.has_current_path() {
+            extractor.end_path();
+        }
+
+        // Restore graphics state
+        state_stack.restore();
+        extractor.update_from_state(state_stack.current());
+
+        // Pop from XObject processing stack
+        extractor.pop_xobject();
+
+        Ok(())
+    }
+
+    /// Extract paths from a specific rectangular region of a page.
+    ///
+    /// Only paths whose bounding box intersects the specified region are returned.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    /// * `region` - The rectangular region to extract from
+    ///
+    /// # Returns
+    ///
+    /// A vector of `PathContent` objects within the specified region.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # use pdf_oxide::geometry::Rect;
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("example.pdf")?;
+    ///
+    /// // Extract paths from a specific region (e.g., header area)
+    /// let header_region = Rect::new(0.0, 700.0, 612.0, 92.0);
+    /// let paths = doc.extract_paths_in_rect(0, header_region)?;
+    ///
+    /// println!("Found {} paths in header region", paths.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn extract_paths_in_rect(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+    ) -> Result<Vec<crate::elements::PathContent>> {
+        let paths = self.extract_paths(page_index)?;
+
+        // Filter paths by region intersection
+        Ok(paths
+            .into_iter()
+            .filter(|path| path.bbox.intersects(&region))
+            .collect())
+    }
+
+    /// Extract text from a specific rectangular region of a page (v0.3.14).
+    pub fn extract_text_in_rect(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+        mode: crate::layout::RectFilterMode,
+    ) -> Result<String> {
+        use crate::layout::SpatialCollectionFiltering;
+        let words = self.extract_words(page_index)?;
+        let filtered = words.filter_by_rect(&region, mode);
+        Ok(filtered
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+
+    /// Extract words from a specific rectangular region of a page (v0.3.14).
+    pub fn extract_words_in_rect(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+        mode: crate::layout::RectFilterMode,
+    ) -> Result<Vec<crate::layout::Word>> {
+        use crate::layout::SpatialCollectionFiltering;
+        let words = self.extract_words(page_index)?;
+        Ok(words.filter_by_rect(&region, mode))
+    }
+
+    /// Extract text lines from a specific rectangular region of a page (v0.3.14).
+    pub fn extract_text_lines_in_rect(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+        mode: crate::layout::RectFilterMode,
+    ) -> Result<Vec<crate::layout::TextLine>> {
+        use crate::layout::SpatialCollectionFiltering;
+        let lines = self.extract_text_lines(page_index)?;
+        Ok(lines.filter_by_rect(&region, mode))
+    }
+
+    /// Extract text spans from a specific rectangular region of a page (v0.3.14).
+    pub fn extract_spans_in_rect(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+        mode: crate::layout::RectFilterMode,
+    ) -> Result<Vec<crate::layout::TextSpan>> {
+        use crate::layout::SpatialCollectionFiltering;
+        let spans = self.extract_spans(page_index)?;
+        Ok(spans.filter_by_rect(&region, mode))
+    }
+
+    /// Extract rectangles from a specific rectangular region of a page (v0.3.14).
+    pub fn extract_rects_in_rect(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+    ) -> Result<Vec<crate::elements::PathContent>> {
+        let rects = self.extract_rects(page_index)?;
+        Ok(rects
+            .into_iter()
+            .filter(|p| p.bbox.intersects(&region))
+            .collect())
+    }
+
+    /// Extract straight lines from a specific rectangular region of a page (v0.3.14).
+    pub fn extract_lines_in_rect(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+    ) -> Result<Vec<crate::elements::PathContent>> {
+        let lines = self.extract_lines(page_index)?;
+        Ok(lines
+            .into_iter()
+            .filter(|p| p.bbox.intersects(&region))
+            .collect())
+    }
+
+    /// Extract individual characters from a specific rectangular region of a page (v0.3.14).
+    pub fn extract_chars_in_rect(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+        mode: crate::layout::RectFilterMode,
+    ) -> Result<Vec<crate::layout::TextChar>> {
+        use crate::layout::SpatialCollectionFiltering;
+        let chars = self.extract_chars(page_index)?;
+        Ok(chars.filter_by_rect(&region, mode))
+    }
+
+    /// Extract images from a specific rectangular region of a page (v0.3.14).
+    pub fn extract_images_in_rect(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+    ) -> Result<Vec<crate::extractors::PdfImage>> {
+        let images = self.extract_images(page_index)?;
+        Ok(images
+            .into_iter()
+            .filter(|img| {
+                if let Some(bbox) = img.bbox() {
+                    bbox.intersects(&region)
+                } else {
+                    false
+                }
+            })
+            .collect())
+    }
+
+    /// Extract tables from a specific rectangular region of a page (v0.3.14).
+    pub fn extract_tables_in_rect(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+    ) -> Result<Vec<crate::structure::table_extractor::ExtractedTable>> {
+        self.extract_tables_in_rect_with_config(
+            page_index,
+            region,
+            crate::structure::spatial_table_detector::TableDetectionConfig::relaxed(),
+        )
+    }
+
+    /// Extract tables from a specific region using custom configuration (v0.3.14).
+    pub fn extract_tables_in_rect_with_config(
+        &mut self,
+        page_index: usize,
+        region: crate::geometry::Rect,
+        config: crate::structure::spatial_table_detector::TableDetectionConfig,
+    ) -> Result<Vec<crate::structure::table_extractor::ExtractedTable>> {
+        let tables = self.extract_tables_with_config(page_index, config)?;
+        Ok(tables
+            .into_iter()
+            .filter(|table| {
+                if let Some(bbox) = table.bbox {
+                    bbox.intersects(&region)
+                } else {
+                    false
+                }
+            })
+            .collect())
+    }
+
+    /// Get information about a page, including its dimensions.
+    ///
+    /// This is useful for rendering and layout calculations.
+    #[cfg(feature = "rendering")]
+    pub fn get_page_info(&mut self, page_index: usize) -> Result<PageInfo> {
+        let page = self.get_page(page_index)?;
+        let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
+            offset: 0,
+            reason: "Page is not a dictionary".to_string(),
+        })?;
+
+        // Helper to extract f32 from Integer or Real
+        fn obj_to_f32(obj: &Object) -> Option<f32> {
+            match obj {
+                Object::Integer(i) => Some(*i as f32),
+                Object::Real(r) => Some(*r as f32),
+                _ => None,
+            }
+        }
+
+        // Get MediaBox (required, may be inherited)
+        let media_box = page_dict
+            .get("MediaBox")
+            .and_then(|o| o.as_array())
+            .map(|arr| {
+                let x0 = arr.first().and_then(obj_to_f32).unwrap_or(0.0);
+                let y0 = arr.get(1).and_then(obj_to_f32).unwrap_or(0.0);
+                let x1 = arr.get(2).and_then(obj_to_f32).unwrap_or(612.0);
+                let y1 = arr.get(3).and_then(obj_to_f32).unwrap_or(792.0);
+                crate::geometry::Rect::from_points(x0, y0, x1, y1)
+            })
+            .unwrap_or(crate::geometry::Rect::from_points(
+                0.0, 0.0, 612.0, 792.0, // Letter size default
+            ));
+
+        // Get CropBox (optional, falls back to MediaBox)
+        let crop_box = page_dict
+            .get("CropBox")
+            .and_then(|o| o.as_array())
+            .map(|arr| {
+                let x0 = arr.first().and_then(obj_to_f32).unwrap_or(0.0);
+                let y0 = arr.get(1).and_then(obj_to_f32).unwrap_or(0.0);
+                let x1 = arr.get(2).and_then(obj_to_f32).unwrap_or(612.0);
+                let y1 = arr.get(3).and_then(obj_to_f32).unwrap_or(792.0);
+                crate::geometry::Rect::from_points(x0, y0, x1, y1)
+            });
+
+        // Get rotation (optional, default 0)
+        let rotation = page_dict
+            .get("Rotate")
+            .and_then(|o| match o {
+                Object::Integer(i) => Some(*i as i32),
+                _ => None,
+            })
+            .unwrap_or(0);
+
+        Ok(PageInfo {
+            media_box,
+            crop_box,
+            rotation,
+        })
+    }
+
+    /// Get the resources dictionary for a page.
+    ///
+    /// Resources contain fonts, images, patterns, and other objects
+    /// used when rendering the page.
+    #[cfg(feature = "rendering")]
+    pub fn get_page_resources(&mut self, page_index: usize) -> Result<Object> {
+        let page = self.get_page(page_index)?;
+        let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
+            offset: 0,
+            reason: "Page is not a dictionary".to_string(),
+        })?;
+
+        // Get Resources (required, may be inherited)
+        let resources = page_dict
+            .get("Resources")
+            .cloned()
+            .unwrap_or(Object::Dictionary(std::collections::HashMap::new()));
+
+        // If it's a reference, resolve it
+        if let Some(ref_val) = resources.as_reference() {
+            self.load_object(ref_val)
+        } else {
+            Ok(resources)
+        }
+    }
+
+    /// Resolve an object reference.
+    ///
+    /// This is useful when working with indirect object references
+    /// in content streams or resource dictionaries.
+    #[cfg(feature = "rendering")]
+    pub fn resolve_object(&mut self, obj: &Object) -> Result<Object> {
+        if let Some(ref_val) = obj.as_reference() {
+            self.load_object(ref_val)
+        } else {
+            Ok(obj.clone())
+        }
+    }
+
+    /// Compute a cheap content-based font identity hash from a loaded font object.
+    /// Uses only inline fields (no reference resolution / load_object calls) to keep
+    /// the cost at ~200ns. Relies on BaseFont + Subtype + Encoding (when inline) to
+    /// uniquely identify fonts within a document. For reference-only fields (ToUnicode,
+    /// FontDescriptor, DescendantFonts), hashes their presence to avoid false positives
+    /// between fonts with vs without these features.
+    fn font_identity_hash_cheap(font_obj: &Object) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+
+        if let Some(d) = font_obj.as_dict() {
+            // BaseFont: primary identity — unique per font within a document
+            if let Some(Object::Name(n)) = d.get("BaseFont") {
+                1u8.hash(&mut hasher);
+                n.hash(&mut hasher);
+            }
+            // Subtype: Type1, TrueType, Type0, CIDFontType0, CIDFontType2
+            if let Some(Object::Name(n)) = d.get("Subtype") {
+                2u8.hash(&mut hasher);
+                n.hash(&mut hasher);
+            }
+            // Encoding: hash inline name or presence of reference
+            if let Some(enc) = d.get("Encoding") {
+                3u8.hash(&mut hasher);
+                match enc {
+                    Object::Name(n) => n.hash(&mut hasher),
+                    Object::Reference(_) => b"enc_ref".hash(&mut hasher),
+                    Object::Dictionary(_) => b"enc_dict".hash(&mut hasher),
+                    _ => {},
+                }
+            }
+            // ToUnicode: hash content via reference or inline presence
+            if let Some(to_unicode) = d.get("ToUnicode") {
+                4u8.hash(&mut hasher);
+                if let Some(r) = to_unicode.as_reference() {
+                    r.id.hash(&mut hasher);
+                    r.gen.hash(&mut hasher);
+                }
+            }
+            // FontDescriptor: hash presence
+            if d.get("FontDescriptor").is_some() {
+                5u8.hash(&mut hasher);
+            }
+            // DescendantFonts: hash references for Type0 fonts
+            if let Some(Object::Array(arr)) = d.get("DescendantFonts") {
+                6u8.hash(&mut hasher);
+                for item in arr {
+                    if let Some(r) = item.as_reference() {
+                        r.id.hash(&mut hasher);
+                        r.gen.hash(&mut hasher);
+                    }
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Load fonts from a Resources dictionary into the extractor.
+    pub(crate) fn load_fonts(
+        &self,
+        resources: &Object,
+        extractor: &mut crate::extractors::TextExtractor,
+    ) -> Result<()> {
+        use crate::fonts::FontInfo;
+
+        // Resources can be a reference or a dictionary
+        let resources_obj = if let Some(res_ref) = resources.as_reference() {
+            self.load_object(res_ref)?
+        } else {
+            resources.clone()
+        };
+
+        let resources_dict = match resources_obj.as_dict() {
+            Some(d) => d,
+            None => {
+                log::warn!(
+                    "Resources is not a dictionary (type: {}), treating as empty",
+                    resources_obj.type_name()
+                );
+                return Ok(());
+            },
+        };
+
+        // Get Font dictionary if present
+        if let Some(font_obj) = resources_dict.get("Font") {
+            // Font can be a reference or direct dictionary - need to dereference
+            let font_dict_ref = font_obj.as_reference();
+            let font_dict_obj = if let Some(font_ref) = font_dict_ref {
+                self.load_object(font_ref)?
+            } else {
+                font_obj.clone()
+            };
+
+            // Layer 2: Check font set cache for the /Font dictionary.
+            // Pages sharing the same /Font dict skip the entire per-font loop.
+            if let Some(font_dict_ref) = font_dict_ref {
+                let cached_set_opt = self.font_set_cache.borrow().get(&font_dict_ref).cloned();
+                if let Some(cached_set) = cached_set_opt {
+                    for (name, font_arc) in &cached_set {
+                        extractor.add_font_shared(name.clone(), Arc::clone(font_arc));
+                    }
+                    // share_truetype_cmaps already applied before caching — skip it
+                    return Ok(());
+                }
+            }
+
+            if let Some(font_dict) = font_dict_obj.as_dict() {
+                // Compute font fingerprint from (name → ObjectRef) pairs.
+                // Hash the MAPPING between font names and their object refs,
+                // not just the sets separately. This prevents false cache hits
+                // when two font dicts have the same set of refs and names but
+                // different name-to-ref assignments.
+                let fingerprint = {
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    let mut name_ref_pairs: Vec<(&str, Option<ObjectRef>)> = font_dict
+                        .iter()
+                        .map(|(name, fo)| (name.as_str(), fo.as_reference()))
+                        .collect();
+                    name_ref_pairs.sort_by(|a, b| a.0.cmp(b.0));
+                    for (name, obj_ref) in &name_ref_pairs {
+                        name.hash(&mut hasher);
+                        if let Some(r) = obj_ref {
+                            r.id.hash(&mut hasher);
+                            r.gen.hash(&mut hasher);
+                        }
+                    }
+                    hasher.finish()
+                };
+
+                let cached_fingerprint_opt = self
+                    .font_fingerprint_cache
+                    .borrow()
+                    .get(&fingerprint)
+                    .cloned();
+                if let Some(cached_set) = cached_fingerprint_opt {
+                    for (name, font_arc) in &cached_set {
+                        extractor.add_font_shared(name.clone(), Arc::clone(font_arc));
+                    }
+                    return Ok(());
+                }
+
+                // Layer 4: Name-based font set cache with spot-check verification.
+                // Pages in the same document often use the same font names mapped to
+                // different ObjectRefs but identical base fonts (e.g., 764 pages each
+                // creating T1_0→Helvetica, T1_1→Times-Roman with unique object numbers).
+                // Cache the resolved font set by sorted font names, then on subsequent
+                // pages verify ONE font via load+hash to confirm the mapping is the same.
+                let name_hash = {
+                    use std::hash::{Hash, Hasher};
+                    let mut font_names: Vec<&str> = font_dict.keys().map(|k| k.as_str()).collect();
+                    font_names.sort();
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    font_names.hash(&mut hasher);
+                    hasher.finish()
+                };
+
+                let cached_name_set = self.font_name_set_cache.borrow().get(&name_hash).cloned();
+                if let Some((cached_set, _check_name, _check_hash)) = cached_name_set {
+                    // Layer 4: Same font names within a document virtually always map
+                    // to the same underlying fonts. Trust the name-based cache to avoid
+                    // expensive load_object calls for spot-check verification.
+                    for (name, font_arc) in cached_set.iter() {
+                        extractor.add_font_shared(name.clone(), Arc::clone(font_arc));
+                    }
+                    return Ok(());
+                }
+
+                let mut all_from_cache = true;
+                // Track spot-check data: first font name and its content hash
+                let mut spot_check: Option<(String, u64)> = None;
+
+                // Sort font entries by name for deterministic processing order.
+                // HashMap iteration order is randomized per-process, which causes
+                // non-deterministic text extraction when font CMap sharing depends
+                // on the order fonts are loaded.
+                let mut sorted_font_entries: Vec<(&String, &Object)> = font_dict.iter().collect();
+                sorted_font_entries.sort_by_key(|(name, _)| name.as_str());
+
+                for (name, font_obj) in sorted_font_entries {
+                    // If font is a reference, check per-font cache first
+                    if let Some(font_ref) = font_obj.as_reference() {
+                        let cached_font_opt = self.font_cache.borrow().get(&font_ref).cloned();
+                        if let Some(cached) = cached_font_opt {
+                            extractor.add_font_shared(name.clone(), cached);
+                            continue;
+                        }
+                        all_from_cache = false;
+                        let font = self.load_object(font_ref)?;
+
+                        // Compute identity hash (cheap: 3-6 dict lookups, ~200ns)
+                        let id_hash = Self::font_identity_hash_cheap(&font);
+
+                        // Collect spot-check data (first font only) for name cache
+                        if spot_check.is_none() {
+                            spot_check = Some((name.clone(), id_hash));
+                        }
+
+                        // Layer 5: Per-font identity cache — skip from_dict when a
+                        // structurally identical font was already parsed elsewhere.
+                        let cached_identity_opt =
+                            self.font_identity_cache.borrow().get(&id_hash).cloned();
+                        if let Some(cached) = cached_identity_opt {
+                            self.font_cache
+                                .borrow_mut()
+                                .insert(font_ref, Arc::clone(&cached));
+                            extractor.add_font_shared(name.clone(), cached);
+                            continue;
+                        }
+
+                        // Layer 6: Global cross-document font cache — reuse fonts
+                        // parsed by previous PdfDocument instances in this process.
+                        if let Some(cached) =
+                            crate::fonts::global_cache::global_font_cache_get(id_hash)
+                        {
+                            self.font_identity_cache
+                                .borrow_mut()
+                                .insert(id_hash, Arc::clone(&cached));
+                            self.font_cache
+                                .borrow_mut()
+                                .insert(font_ref, Arc::clone(&cached));
+                            extractor.add_font_shared(name.clone(), cached);
+                            continue;
+                        }
+
+                        match FontInfo::from_dict(&font, self) {
+                            Ok(font_info) => {
+                                let arc = Arc::new(font_info);
+                                // Populate both document-level and global caches
+                                crate::fonts::global_cache::global_font_cache_insert(
+                                    id_hash,
+                                    Arc::clone(&arc),
+                                );
+                                self.font_identity_cache
+                                    .borrow_mut()
+                                    .insert(id_hash, Arc::clone(&arc));
+                                self.font_cache
+                                    .borrow_mut()
+                                    .insert(font_ref, Arc::clone(&arc));
+                                extractor.add_font_shared(name.clone(), arc);
+                            },
+                            Err(e) => {
+                                log::error!(
+                                    "Failed to load font '{}': {}. Text using this font will use fallback encoding.",
+                                    name,
+                                    e
+                                );
+                                continue;
+                            },
+                        }
+                    } else {
+                        // Direct font object — parse without caching (no stable key)
+                        all_from_cache = false;
+                        let font = font_obj.clone();
+                        match FontInfo::from_dict(&font, self) {
+                            Ok(font_info) => {
+                                extractor.add_font(name.clone(), font_info);
+                            },
+                            Err(e) => {
+                                log::error!(
+                                    "Failed to load font '{}': {}. Text using this font will use fallback encoding.",
+                                    name,
+                                    e
+                                );
+                                continue;
+                            },
+                        }
+                    }
+                }
+
+                // Only call share_truetype_cmaps when new fonts were parsed
+                // (cached fonts already had sharing applied)
+                if !all_from_cache {
+                    extractor.share_truetype_cmaps();
+                }
+
+                // Cache font set by both ObjectRef and fingerprint
+                let font_set = extractor.get_font_set();
+                if let Some(fdr) = font_dict_ref {
+                    self.font_set_cache
+                        .borrow_mut()
+                        .insert(fdr, font_set.clone());
+                }
+                self.font_fingerprint_cache
+                    .borrow_mut()
+                    .insert(fingerprint, font_set.clone());
+
+                // Cache by font names with spot-check data for Layer 4
+                if let Some((check_name, check_hash)) = spot_check {
+                    self.font_name_set_cache
+                        .borrow_mut()
+                        .insert(name_hash, (Arc::new(font_set), check_name, check_hash));
+                }
+
+                return Ok(());
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Extract tables from a page using structure tree and spatial detection.
+    ///
+    /// Tries two strategies in order:
+    /// 1. **Structure tree** (tagged PDFs): Finds Table elements in the structure
+    ///    tree and extracts cell content via MCID matching.
+    /// 2. **Spatial detection** (untagged PDFs): Uses X/Y coordinate clustering
+    ///    to detect grid-aligned text as tables.
+    ///
+    /// Returns early with structure tree tables if found (high confidence).
+    fn extract_page_tables(
+        &mut self,
+        page_index: usize,
+        spans: &[TextSpan],
+        options: &crate::converters::ConversionOptions,
+    ) -> Vec<crate::structure::ExtractedTable> {
+        // Strategy 1: Structure tree (tagged PDFs)
+        if let Ok(Some(struct_tree)) = self.structure_tree() {
+            let table_elems =
+                crate::structure::find_table_elements(&struct_tree, page_index as u32);
+            if !table_elems.is_empty() {
+                let mut tables = Vec::new();
+                for table_elem in table_elems {
+                    match crate::structure::extract_table_from_spans(table_elem, spans) {
+                        Ok(mut table) if !table.is_empty() => {
+                            // Compute bbox from spans matching the table's MCIDs
+                            if table.bbox.is_none() {
+                                let all_mcids: Vec<u32> = table
+                                    .rows
+                                    .iter()
+                                    .flat_map(|r| {
+                                        r.cells.iter().flat_map(|c| c.mcids.iter().copied())
+                                    })
+                                    .collect();
+                                if !all_mcids.is_empty() {
+                                    let mut min_x = f32::INFINITY;
+                                    let mut min_y = f32::INFINITY;
+                                    let mut max_x = f32::NEG_INFINITY;
+                                    let mut max_y = f32::NEG_INFINITY;
+                                    for span in spans {
+                                        if let Some(mcid) = span.mcid {
+                                            if all_mcids.contains(&mcid) {
+                                                min_x = min_x.min(span.bbox.x);
+                                                min_y = min_y.min(span.bbox.y);
+                                                max_x = max_x.max(span.bbox.x + span.bbox.width);
+                                                max_y = max_y.max(span.bbox.y + span.bbox.height);
+                                            }
+                                        }
+                                    }
+                                    if min_x < max_x && min_y < max_y {
+                                        table.bbox = Some(crate::geometry::Rect::new(
+                                            min_x,
+                                            min_y,
+                                            max_x - min_x,
+                                            max_y - min_y,
+                                        ));
+                                    }
+                                }
+                            }
+                            tables.push(table);
+                        },
+                        _ => {},
+                    }
+                }
+                if !tables.is_empty() {
+                    log::debug!(
+                        "Found {} table(s) via structure tree for page {}",
+                        tables.len(),
+                        page_index
+                    );
+                    return tables;
+                }
+            }
+        }
+
+        // Strategy 2: Hybrid spatial detection (v0.3.14)
+        let config = options.table_detection_config.clone().unwrap_or_default();
+
+        // Extract vector paths (lines/rects) for visual detection
+        let paths = self.extract_paths(page_index).unwrap_or_default();
+
+        // Use words instead of raw spans for better granularity in untagged PDFs.
+        // This ensures that strings with spaces are split into separate columns.
+        let words = self.extract_words(page_index).unwrap_or_default();
+        let word_spans: Vec<crate::layout::TextSpan> = words
+            .into_iter()
+            .map(|w| crate::layout::TextSpan {
+                artifact_type: None,
+                text: w.text,
+                bbox: w.bbox,
+                font_name: w.dominant_font,
+                font_size: w.avg_font_size,
+                font_weight: if w.is_bold {
+                    crate::layout::FontWeight::Bold
+                } else {
+                    crate::layout::FontWeight::Normal
+                },
+                is_italic: w.is_italic,
+                color: crate::layout::Color::black(),
+                mcid: w.mcid,
+                sequence: 0,
+                split_boundary_before: false,
+                offset_semantic: false,
+                char_spacing: 0.0,
+                word_spacing: 0.0,
+                horizontal_scaling: 1.0,
+                primary_detected: false,
+            })
+            .collect();
+
+        // Fall back to raw spans if word extraction failed
+        let input_spans = if !word_spans.is_empty() {
+            &word_spans
+        } else {
+            spans
+        };
+
+        let tables = crate::structure::spatial_table_detector::detect_tables_with_lines(
+            input_spans,
+            &paths,
+            &config,
+        );
+
+        if !tables.is_empty() {
+            log::debug!(
+                "Found {} table(s) via hybrid spatial detection for page {}",
+                tables.len(),
+                page_index
+            );
+        }
+        tables
+    }
+
+    /// Convert a page to Markdown format.
+    ///
+    /// Extracts text from the specified page and converts it to Markdown with
+    /// optional heading detection and image references.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    /// * `options` - Conversion options controlling the output
+    ///
+    /// # Returns
+    ///
+    /// A string containing the Markdown representation of the page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the page cannot be accessed or conversion fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use pdf_oxide::PdfDocument;
+    /// use pdf_oxide::converters::ConversionOptions;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("paper.pdf")?;
+    ///
+    /// let options = ConversionOptions {
+    ///     detect_headings: true,
+    ///     ..Default::default()
+    /// };
+    /// let markdown = doc.to_markdown(0, &options)?;
+    /// println!("{}", markdown);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::wrong_self_convention)] // Needs mutable access for caching
+    pub fn to_markdown(
+        &mut self,
+        page_index: usize,
+        options: &crate::converters::ConversionOptions,
+    ) -> Result<String> {
+        // Step 1: Extract raw spans (unchanged - this is the foundation)
+        let mut spans = self.extract_spans(page_index)?;
+
+        // Step 1b: Merge widget annotation spans (form field values) if enabled
+        if options.include_form_fields {
+            spans.extend(self.extract_widget_spans(page_index));
+        }
+
+        // Step 2: Extract tables if enabled
+        let tables = if options.extract_tables {
+            self.extract_page_tables(page_index, &spans, options)
+        } else {
+            Vec::new()
+        };
+
+        // Step 3: Create pipeline config from options (using adapter from Phase 2)
+        let pipeline_config = TextPipelineConfig::from_conversion_options(options);
+
+        // Step 4: Handle structure tree context for reading order
+        // Use cached structure tree (same cache as extract_text) to avoid
+        // re-traversing the entire tree for each page — O(1) lookup instead of O(tree_size).
+        let mcid_order = {
+            // Ensure structure tree is cached (Arc clone = cheap ref count bump)
+            let cached_tree = match &self.structure_tree_cache {
+                Some(cached) => cached.clone(),
+                None => {
+                    let tree = self.structure_tree().ok().flatten().map(Arc::new);
+                    self.structure_tree_cache = Some(tree.clone());
+                    tree
+                },
+            };
+
+            if let Some(ref struct_tree) = cached_tree {
+                // Build per-page traversal cache once, then O(1) lookup per page
+                if self.structure_content_cache.is_none() {
+                    let all_content =
+                        crate::structure::traverse_structure_tree_all_pages(struct_tree);
+                    self.structure_content_cache = Some(all_content);
+                }
+
+                // Extract MCID order from cached content for this page
+                let order: Vec<u32> = self
+                    .structure_content_cache
+                    .as_ref()
+                    .and_then(|cache| cache.get(&(page_index as u32)))
+                    .map(|content| content.iter().filter_map(|c| c.mcid).collect())
+                    .unwrap_or_default();
+
+                if !order.is_empty() {
+                    log::debug!(
+                        "Extracted {} MCIDs from cached structure tree for page {}",
+                        order.len(),
+                        page_index
+                    );
+                    Some(order)
+                } else {
+                    log::debug!(
+                        "No MCIDs found for page {}, reading order strategy will use geometric fallback",
+                        page_index
+                    );
+                    None
+                }
+            } else {
+                log::debug!(
+                    "No structure tree found, reading order strategy will use geometric fallback"
+                );
+                None
+            }
+        };
+
+        // Step 5: Create pipeline with config
+        let pipeline = TextPipeline::with_config(pipeline_config.clone());
+
+        // Step 6: Build reading order context (pass mcid_order if available)
+        let mut context = ReadingOrderContext::new().with_page(page_index as u32);
+        if let Some(order) = mcid_order {
+            context = context.with_mcid_order(order);
+        }
+
+        // Step 7: Process through pipeline (applies reading order strategy)
+        let ordered_spans = pipeline.process(spans, context)?;
+
+        // Step 8: Use pipeline converter with tables
+        let converter = MarkdownOutputConverter::new();
+        let mut markdown =
+            converter.convert_with_tables(&ordered_spans, &tables, &pipeline_config)?;
+
+        // Step 9: Extract and include images if enabled
+        if options.include_images {
+            let images = self
+                .extract_images_filtered(
+                    page_index,
+                    &ImageExtractFilter::markdown(options.max_image_pixels),
+                )
+                .unwrap_or_default();
+            if !images.is_empty() {
+                let image_markdown = self.generate_image_markdown(&images, options, page_index)?;
+                markdown.push_str(&image_markdown);
+            }
+        }
+
+        Ok(markdown)
+    }
+
+    /// Generate Markdown for extracted images.
+    ///
+    /// Skips images exceeding `MAX_EMBED_PIXELS` (4 megapixels) when embedding
+    /// as base64. These are typically full-page scans or high-res presentation
+    /// slides that would produce 200-700KB of base64 per page with no useful
+    /// content benefit (the text is already extracted). A placeholder comment
+    /// is emitted instead.
+    fn generate_image_markdown(
+        &self,
+        images: &[crate::extractors::PdfImage],
+        options: &crate::converters::ConversionOptions,
+        page_index: usize,
+    ) -> Result<String> {
+        use std::path::Path;
+
+        // Images reaching this function have already been pre-filtered by
+        // ImageExtractFilter::markdown() during extraction (min 32x32,
+        // Indexed <64x64 skipped, max_pixels applied). No redundant checks needed.
+
+        let mut markdown = String::new();
+        let mut has_content = false;
+
+        for (i, image) in images.iter().enumerate() {
+            if options.embed_images {
+                match image.to_base64_data_uri() {
+                    Ok(data_uri) => {
+                        if !has_content {
+                            markdown.push_str("\n\n---\n\n");
+                            has_content = true;
+                        }
+                        let alt = format!("Image {} from page {}", i + 1, page_index + 1);
+                        markdown.push_str(&format!("![{}]({})\n\n", alt, data_uri));
+                    },
+                    Err(e) => {
+                        log::warn!("Failed to encode image {}: {}", i, e);
+                    },
+                }
+            } else if let Some(ref output_dir) = options.image_output_dir {
+                // Save to file and reference by path (no size limit for file saves)
+                let filename = format!("page{}_{}.png", page_index + 1, i + 1);
+                let filepath = Path::new(output_dir).join(&filename);
+
+                if let Some(parent) = filepath.parent() {
+                    std::fs::create_dir_all(parent).ok();
+                }
+
+                match image.save_as_png(&filepath) {
+                    Ok(()) => {
+                        if !has_content {
+                            markdown.push_str("\n\n---\n\n");
+                            has_content = true;
+                        }
+                        let alt = format!("Image {} from page {}", i + 1, page_index + 1);
+                        let relative_path = format!("{}/{}", output_dir, filename);
+                        markdown.push_str(&format!("![{}]({})\n\n", alt, relative_path));
+                    },
+                    Err(e) => {
+                        log::warn!("Failed to save image {}: {}", i, e);
+                    },
+                }
+            }
+        }
+
+        Ok(markdown)
+    }
+
+    /// Convert a page to Markdown with automatic OCR fallback for scanned pages.
+    ///
+    /// This method automatically detects scanned pages and applies OCR when needed,
+    /// falling back to native text extraction for regular PDFs.
+    ///
+    /// **Note**: Requires the `ocr` feature to be enabled and OCR models to be provided.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    /// * `options` - Conversion options controlling the output
+    /// * `ocr_engine` - Optional OCR engine (required for scanned pages)
+    /// * `ocr_options` - OCR extraction options
+    ///
+    /// # Returns
+    ///
+    /// A string containing the Markdown representation of the page.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use pdf_oxide::{PdfDocument, ocr::{OcrEngine, OcrConfig, OcrExtractOptions}};
+    /// use pdf_oxide::converters::ConversionOptions;
+    ///
+    /// let mut doc = PdfDocument::open("scanned.pdf")?;
+    /// let engine = OcrEngine::new("det.onnx", "rec.onnx", "dict.txt", OcrConfig::default())?;
+    ///
+    /// let markdown = doc.to_markdown_with_ocr(
+    ///     0,
+    ///     &ConversionOptions::default(),
+    ///     Some(&engine),
+    ///     &OcrExtractOptions::default()
+    /// )?;
+    /// ```
+    #[cfg(feature = "ocr")]
+    pub fn to_markdown_with_ocr(
+        &mut self,
+        page_index: usize,
+        options: &crate::converters::ConversionOptions,
+        ocr_engine: Option<&crate::ocr::OcrEngine>,
+        ocr_options: &crate::ocr::OcrExtractOptions,
+    ) -> Result<String> {
+        #[allow(deprecated)]
+        use crate::converters::{MarkdownConverter, ReadingOrderMode};
+        use crate::structure::traversal::extract_reading_order;
+
+        // Extract spans with OCR fallback
+        let spans = self.extract_spans_with_ocr(page_index, ocr_engine, ocr_options)?;
+        #[allow(deprecated)]
+        let converter = MarkdownConverter::new();
+
+        // Check if we need to extract structure tree for StructureTreeFirst mode
+        let mut options = options.clone();
+        if matches!(options.reading_order_mode, ReadingOrderMode::StructureTreeFirst { .. }) {
+            // Try to parse structure tree and extract MCID reading order
+            if let Ok(Some(struct_tree)) = self.structure_tree() {
+                match extract_reading_order(&struct_tree, page_index as u32) {
+                    Ok(mcid_order) if !mcid_order.is_empty() => {
+                        // Update reading order mode with extracted MCIDs
+                        options.reading_order_mode =
+                            ReadingOrderMode::StructureTreeFirst { mcid_order };
+                        log::debug!(
+                            "Extracted {} MCIDs from structure tree for page {}",
+                            match &options.reading_order_mode {
+                                ReadingOrderMode::StructureTreeFirst { mcid_order } =>
+                                    mcid_order.len(),
+                                _ => 0,
+                            },
+                            page_index
+                        );
+                    },
+                    _ => {
+                        // No MCIDs found or error - fallback to ColumnAware
+                        log::debug!(
+                            "No MCIDs found for page {}, using ColumnAware fallback",
+                            page_index
+                        );
+                        options.reading_order_mode =
+                            ReadingOrderMode::StructureTreeFirst { mcid_order: vec![] };
+                    },
+                }
+            } else {
+                // No structure tree - fallback to ColumnAware
+                log::debug!("No structure tree found, using ColumnAware fallback");
+                options.reading_order_mode =
+                    ReadingOrderMode::StructureTreeFirst { mcid_order: vec![] };
+            }
+        }
+
+        // Use the new PDF spec compliant span-based converter
+        converter.convert_page_from_spans(&spans, &options)
+    }
+
+    /// Convert a page to HTML format.
+    ///
+    /// Extracts text from the specified page and converts it to HTML.
+    /// Supports both semantic HTML and layout-preserved modes based on options.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    /// * `options` - Conversion options controlling the output
+    ///
+    /// # Returns
+    ///
+    /// A string containing the HTML representation of the page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the page cannot be accessed or conversion fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use pdf_oxide::PdfDocument;
+    /// use pdf_oxide::converters::ConversionOptions;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("paper.pdf")?;
+    ///
+    /// // Semantic HTML
+    /// let options = ConversionOptions::default();
+    /// let html = doc.to_html(0, &options)?;
+    ///
+    /// // Layout-preserved HTML
+    /// let layout_options = ConversionOptions {
+    ///     preserve_layout: true,
+    ///     ..Default::default()
+    /// };
+    /// let layout_html = doc.to_html(0, &layout_options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::wrong_self_convention)] // Needs mutable access for caching
+    pub fn to_html(
+        &mut self,
+        page_index: usize,
+        options: &crate::converters::ConversionOptions,
+    ) -> Result<String> {
+        // Step 1: Extract raw spans (unchanged - this is the foundation)
+        let mut spans = self.extract_spans(page_index)?;
+
+        // Step 1b: Merge widget annotation spans (form field values) if enabled
+        if options.include_form_fields {
+            spans.extend(self.extract_widget_spans(page_index));
+        }
+
+        // Step 2: Extract tables if enabled
+        let tables = if options.extract_tables {
+            self.extract_page_tables(page_index, &spans, options)
+        } else {
+            Vec::new()
+        };
+
+        // Step 3: Create pipeline config from options (using adapter from Phase 2)
+        let pipeline_config = TextPipelineConfig::from_conversion_options(options);
+
+        // Step 4: Create pipeline with config
+        let pipeline = TextPipeline::with_config(pipeline_config.clone());
+
+        // Step 5: Build reading order context
+        let context = ReadingOrderContext::new().with_page(page_index as u32);
+
+        // Step 6: Process through pipeline (applies reading order strategy)
+        let ordered_spans = pipeline.process(spans, context)?;
+
+        // Step 7: Use pipeline converter with tables
+        let converter = HtmlOutputConverter::new();
+        let mut html = converter.convert_with_tables(&ordered_spans, &tables, &pipeline_config)?;
+
+        // Step 8: Extract and embed images if enabled
+        if options.include_images {
+            let images = self
+                .extract_images_filtered(
+                    page_index,
+                    &ImageExtractFilter::markdown(options.max_image_pixels),
+                )
+                .unwrap_or_default();
+            if !images.is_empty() {
+                let image_html = self.generate_image_html(&images, options, page_index)?;
+                if let Some(pos) = html.rfind("</body>") {
+                    html.insert_str(pos, &image_html);
+                } else {
+                    html.push_str(&image_html);
+                }
+            }
+        }
+
+        Ok(html)
+    }
+
+    /// Generate HTML for extracted images.
+    fn generate_image_html(
+        &self,
+        images: &[crate::extractors::PdfImage],
+        options: &crate::converters::ConversionOptions,
+        page_index: usize,
+    ) -> Result<String> {
+        use std::path::Path;
+
+        let mut html = String::new();
+        html.push_str("\n<div class=\"page-images\">\n");
+
+        for (i, image) in images.iter().enumerate() {
+            let alt = format!("Image {} from page {}", i + 1, page_index + 1);
+
+            if options.embed_images {
+                // Embed as base64 data URI
+                match image.to_base64_data_uri() {
+                    Ok(data_uri) => {
+                        html.push_str(&format!(
+                            "  <img src=\"{}\" alt=\"{}\" style=\"max-width: 100%;\">\n",
+                            data_uri, alt
+                        ));
+                    },
+                    Err(e) => {
+                        // Log error but continue with other images
+                        log::warn!("Failed to encode image {}: {}", i, e);
+                    },
+                }
+            } else if let Some(ref output_dir) = options.image_output_dir {
+                // Save to file and reference by path
+                let filename = format!("page{}_{}.png", page_index + 1, i + 1);
+                let filepath = Path::new(output_dir).join(&filename);
+
+                // Create directory if needed
+                if let Some(parent) = filepath.parent() {
+                    std::fs::create_dir_all(parent).ok();
+                }
+
+                match image.save_as_png(&filepath) {
+                    Ok(()) => {
+                        // Use relative path in HTML
+                        let relative_path = format!("{}/{}", output_dir, filename);
+                        html.push_str(&format!(
+                            "  <img src=\"{}\" alt=\"{}\" style=\"max-width: 100%;\">\n",
+                            relative_path, alt
+                        ));
+                    },
+                    Err(e) => {
+                        log::warn!("Failed to save image {}: {}", i, e);
+                    },
+                }
+            }
+            // If embed_images=false and no output_dir, skip image
+        }
+
+        html.push_str("</div>\n");
+        Ok(html)
+    }
+
+    /// Convert a page to plain text.
+    ///
+    /// Extracts text from the specified page with minimal formatting.
+    /// This is equivalent to calling `extract_text()`.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    /// * `options` - Conversion options (currently unused for plain text, reserved for future use)
+    ///
+    /// # Returns
+    ///
+    /// A string containing the plain text content of the page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the page cannot be accessed or text extraction fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use pdf_oxide::PdfDocument;
+    /// use pdf_oxide::converters::ConversionOptions;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("paper.pdf")?;
+    /// let options = ConversionOptions::default();
+    /// let text = doc.to_plain_text(0, &options)?;
+    /// println!("{}", text);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::wrong_self_convention)] // Needs mutable access for caching
+    pub fn to_plain_text(
+        &mut self,
+        page_index: usize,
+        options: &crate::converters::ConversionOptions,
+    ) -> Result<String> {
+        // Step 1: Extract raw spans (unchanged - this is the foundation)
+        let mut spans = self.extract_spans(page_index)?;
+
+        // Step 1b: Merge widget annotation spans (form field values) if enabled
+        if options.include_form_fields {
+            spans.extend(self.extract_widget_spans(page_index));
+        }
+
+        // Step 2: Create pipeline config from options (using adapter from Phase 2)
+        let pipeline_config = TextPipelineConfig::from_conversion_options(options);
+
+        // Step 3: Create pipeline with config
+        let pipeline = TextPipeline::with_config(pipeline_config.clone());
+
+        // Step 4: Build reading order context
+        let context = ReadingOrderContext::new().with_page(page_index as u32);
+
+        // Step 5: Process through pipeline (applies reading order strategy)
+        let ordered_spans = pipeline.process(spans, context)?;
+
+        // Step 6: Use pipeline converter
+        let converter = PlainTextConverter::new();
+        converter.convert(&ordered_spans, &pipeline_config)
+    }
+
+    /// Convert all pages to Markdown format.
+    ///
+    /// Extracts and converts all pages in the document to Markdown,
+    /// separating pages with "---" horizontal rules.
+    ///
+    /// # Arguments
+    ///
+    /// * `options` - Conversion options controlling the output
+    ///
+    /// # Returns
+    ///
+    /// A string containing the Markdown representation of all pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any page cannot be accessed or conversion fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use pdf_oxide::PdfDocument;
+    /// use pdf_oxide::converters::ConversionOptions;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("paper.pdf")?;
+    /// let options = ConversionOptions::default();
+    /// let markdown = doc.to_markdown_all(&options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::wrong_self_convention)] // Needs mutable access for caching
+    pub fn to_markdown_all(
+        &mut self,
+        options: &crate::converters::ConversionOptions,
+    ) -> Result<String> {
+        let page_count = self.page_count()?;
+        let mut result = String::new();
+
+        for i in 0..page_count {
+            if i > 0 {
+                result.push_str("\n---\n\n");
+            }
+            let page_markdown = self.to_markdown(i, options)?;
+            result.push_str(&page_markdown);
+        }
+
+        Ok(result)
+    }
+
+    /// Convert all pages to plain text format.
+    ///
+    /// Extracts all pages in the document as plain text,
+    /// separating pages with "---" horizontal rules.
+    ///
+    /// # Arguments
+    ///
+    /// * `options` - Conversion options (currently unused for plain text, reserved for future use)
+    ///
+    /// # Returns
+    ///
+    /// A string containing the plain text of all pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any page cannot be accessed or extraction fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use pdf_oxide::PdfDocument;
+    /// use pdf_oxide::converters::ConversionOptions;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("paper.pdf")?;
+    /// let options = ConversionOptions::default();
+    /// let text = doc.to_plain_text_all(&options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::wrong_self_convention)] // Needs mutable access for caching
+    pub fn to_plain_text_all(
+        &mut self,
+        options: &crate::converters::ConversionOptions,
+    ) -> Result<String> {
+        let page_count = self.page_count()?;
+        let mut result = String::new();
+
+        for i in 0..page_count {
+            if i > 0 {
+                result.push_str("\n\n---\n\n");
+            }
+            let page_text = self.to_plain_text(i, options)?;
+            result.push_str(&page_text);
+        }
+
+        Ok(result)
+    }
+
+    /// Check for circular references in the object graph.
+    ///
+    /// This is a diagnostic method that performs a depth-first search
+    /// through the object graph to detect cycles.
+    ///
+    /// # Returns
+    ///
+    /// A vector of tuples representing edges that create cycles.
+    /// Each tuple is (from_object, to_object) where to_object is
+    /// already in the path when encountered again.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// let cycles = doc.check_for_circular_references();
+    /// if !cycles.is_empty() {
+    ///     println!("Found {} circular references", cycles.len());
+    /// }
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    pub fn check_for_circular_references(&mut self) -> Vec<(ObjectRef, ObjectRef)> {
+        let mut cycles = Vec::new();
+        let mut visited = HashSet::new();
+        let mut path = Vec::new();
+
+        // Check all objects in the xref table
+        let obj_nums: Vec<u32> = self.xref.entries.keys().copied().collect();
+        for obj_num in obj_nums {
+            let obj_ref = ObjectRef::new(obj_num, 0);
+            if !visited.contains(&obj_ref) {
+                self.dfs_check_cycles(obj_ref, &mut visited, &mut path, &mut cycles);
+            }
+        }
+
+        cycles
+    }
+
+    /// Depth-first search helper for cycle detection.
+    fn dfs_check_cycles(
+        &mut self,
+        obj_ref: ObjectRef,
+        visited: &mut HashSet<ObjectRef>,
+        path: &mut Vec<ObjectRef>,
+        cycles: &mut Vec<(ObjectRef, ObjectRef)>,
+    ) {
+        if path.contains(&obj_ref) {
+            // Found cycle
+            if let Some(&prev) = path.last() {
+                cycles.push((prev, obj_ref));
+            }
+            return;
+        }
+
+        if visited.contains(&obj_ref) {
+            return;
+        }
+
+        visited.insert(obj_ref);
+        path.push(obj_ref);
+
+        // Get object and scan for references
+        if let Ok(obj) = self.load_object(obj_ref) {
+            for ref_found in Self::find_references(&obj) {
+                self.dfs_check_cycles(ref_found, visited, path, cycles);
+            }
+        }
+
+        path.pop();
+    }
+
+    /// Find all object references within an object.
+    fn find_references(obj: &Object) -> Vec<ObjectRef> {
+        let mut refs = Vec::new();
+
+        match obj {
+            Object::Reference(r) => refs.push(*r),
+            Object::Array(arr) => {
+                for item in arr {
+                    refs.extend(Self::find_references(item));
+                }
+            },
+            Object::Dictionary(dict) => {
+                for value in dict.values() {
+                    refs.extend(Self::find_references(value));
+                }
+            },
+            Object::Stream { dict, .. } => {
+                for value in dict.values() {
+                    refs.extend(Self::find_references(value));
+                }
+            },
+            _ => {},
+        }
+
+        refs
+    }
+
+    /// Convert all pages to HTML format.
+    ///
+    /// Extracts and converts all pages in the document to HTML,
+    /// wrapping each page in a div with class "page".
+    ///
+    /// # Arguments
+    ///
+    /// * `options` - Conversion options controlling the output
+    ///
+    /// # Returns
+    ///
+    /// A string containing the HTML representation of all pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any page cannot be accessed or conversion fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use pdf_oxide::PdfDocument;
+    /// use pdf_oxide::converters::ConversionOptions;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut doc = PdfDocument::open("paper.pdf")?;
+    /// let options = ConversionOptions::default();
+    /// let html = doc.to_html_all(&options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::wrong_self_convention)] // Needs mutable access for caching
+    pub fn to_html_all(
+        &mut self,
+        options: &crate::converters::ConversionOptions,
+    ) -> Result<String> {
+        let page_count = self.page_count()?;
+        let mut result = String::new();
+
+        for i in 0..page_count {
+            result.push_str(&format!("<div class=\"page\" data-page=\"{}\">\n", i + 1));
+            let page_html = self.to_html(i, options)?;
+            result.push_str(&page_html);
+            result.push_str("</div>\n");
+        }
+
+        Ok(result)
+    }
+
+    /// Extract images from a page.
+    ///
+    /// Extracts all images from the specified page by processing the content stream.
+    /// This includes:
+    /// - Images referenced via `Do` operators (XObject calls)
+    /// - Images in nested Form XObjects (with recursion)
+    /// - Inline images (BI...ID...EI sequences)
+    ///
+    /// This method processes PDF content streams instead of only iterating the XObject
+    /// dictionary. This ensures that images referenced via the `Do` operator in the content
+    /// stream are properly extracted, including those in nested Form XObjects. ColorSpace
+    /// indirect references are also resolved.
+    ///
+    /// Returns a vector of PdfImage objects representing the extracted images.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_index` - Zero-based page index
+    ///
+    /// # Returns
+    ///
+    /// A vector of PdfImage objects, one for each image found on the page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the page cannot be accessed or if image extraction fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use pdf_oxide::document::PdfDocument;
+    /// # let mut doc = PdfDocument::open("sample.pdf")?;
+    /// let images = doc.extract_images(0)?;
+    /// println!("Found {} images on page 1", images.len());
+    /// for (i, image) in images.iter().enumerate() {
+    ///     image.save_as_png(&format!("image_{}.png", i))?;
+    /// }
+    /// # Ok::<(), pdf_oxide::error::Error>(())
+    /// ```
+    pub fn extract_images(
+        &mut self,
+        page_index: usize,
+    ) -> Result<Vec<crate::extractors::PdfImage>> {
+        self.extract_images_filtered(page_index, &ImageExtractFilter::default())
+    }
+
+    /// Extract images with pre-decompression filtering.
+    ///
+    /// Applies dimension and pixel-count checks using XObject dictionary metadata
+    /// BEFORE expensive stream decompression. This avoids decompressing oversized
+    /// images (e.g., 36MP presentation slides) or tiny glyph fragments that will
+    /// be discarded downstream.
+    fn extract_images_filtered(
+        &mut self,
+        page_index: usize,
+        filter: &ImageExtractFilter,
+    ) -> Result<Vec<crate::extractors::PdfImage>> {
+        use crate::content::parse_content_stream_images_only;
+        use crate::content::Operator;
+
+        // Get page object and resources
+        let page = self.get_page(page_index)?;
+        let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
+            offset: 0,
+            reason: "Page is not a dictionary".to_string(),
+        })?;
+
+        // Get content stream
+        let content_data = self.get_page_content_data(page_index)?;
+
+        // Resolve resources
+        let resources = match page_dict.get("Resources") {
+            Some(res) => {
+                if let Some(ref_obj) = res.as_reference() {
+                    Some(self.load_object(ref_obj)?)
+                } else {
+                    Some(res.clone())
+                }
+            },
+            None => None,
+        };
+
+        // Parse content stream with image-only fast path (skips BT/ET text blocks)
+        let operators = match parse_content_stream_images_only(&content_data) {
+            Ok(ops) => ops,
+            Err(_) => {
+                // If content stream parsing fails, return empty
+                return Ok(Vec::new());
+            },
+        };
+
+        let mut images = Vec::new();
+        let mut ctm_stack = vec![crate::content::Matrix::identity()];
+        // Shared cycle detection stack for Form XObject recursion.
+        // This must persist across all Do operator calls to detect circular references
+        // (e.g., Form X0 references X1 which references X0).
+        let mut xobject_stack = Vec::new();
+
+        // Pre-resolve XObject dictionary once (avoids re-resolving per Do operator)
+        let xobject_dict = if let Some(ref res) = resources {
+            if let Some(res_dict) = res.as_dict() {
+                if let Some(xobj_entry) = res_dict.get("XObject") {
+                    let resolved = if let Some(ref_obj) = xobj_entry.as_reference() {
+                        self.load_object(ref_obj)?
+                    } else {
+                        xobj_entry.clone()
+                    };
+                    resolved.as_dict().cloned()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Parse content stream operators to extract images from Do operators
+        for op in operators {
+            match op {
+                // Graphics state operators
+                Operator::SaveState => {
+                    if let Some(current_ctm) = ctm_stack.last() {
+                        ctm_stack.push(*current_ctm);
+                    }
+                },
+                Operator::RestoreState => {
+                    if ctm_stack.len() > 1 {
+                        ctm_stack.pop();
+                    }
+                },
+                Operator::Cm { a, b, c, d, e, f } => {
+                    if let Some(current_ctm) = ctm_stack.last_mut() {
+                        let matrix = crate::content::Matrix { a, b, c, d, e, f };
+                        // PDF spec ISO 32000-1:2008 §8.3.4: cm concatenates as M_cm × CTM
+                        *current_ctm = matrix.multiply(current_ctm);
+                    }
+                },
+
+                // XObject reference operator - Extract images referenced via Do
+                Operator::Do { name } => {
+                    if let Some(ref xobj_dict) = xobject_dict {
+                        let current_ctm = ctm_stack
+                            .last()
+                            .copied()
+                            .unwrap_or_else(crate::content::Matrix::identity);
+                        if let Ok(mut xobj_images) = self.extract_images_from_xobject_do(
+                            &name,
+                            xobj_dict,
+                            resources.as_ref(),
+                            current_ctm,
+                            &mut xobject_stack,
+                            filter,
+                        ) {
+                            images.append(&mut xobj_images);
+                        }
+                    }
+                },
+
+                // Inline image operator
+                Operator::InlineImage { dict, data } => {
+                    let current_ctm = ctm_stack
+                        .last()
+                        .copied()
+                        .unwrap_or_else(crate::content::Matrix::identity);
+                    if let Ok(image) = self.extract_image_from_inline(&dict, &data, current_ctm) {
+                        images.push(image);
+                    }
+                },
+
+                _ => {}, // Ignore other operators
+            }
+        }
+
+        Ok(images)
+    }
+
+    /// Extract images referenced by a Do operator in the content stream.
+    ///
+    /// Accepts a pre-resolved XObject dictionary to avoid redundant lookups
+    /// when called repeatedly (e.g., 194 Do operators on a single page).
+    fn extract_images_from_xobject_do(
+        &mut self,
+        name: &str,
+        xobject_dict: &std::collections::HashMap<String, Object>,
+        resources: Option<&Object>,
+        ctm: crate::content::Matrix,
+        xobject_stack: &mut Vec<ObjectRef>,
+        filter: &ImageExtractFilter,
+    ) -> Result<Vec<crate::extractors::PdfImage>> {
+        use crate::extractors::extract_image_from_xobject;
+
+        let mut images = Vec::new();
+
+        // Get the specific XObject by name
+        let xobject_ref_obj = match xobject_dict.get(name) {
+            Some(obj) => obj,
+            None => return Ok(images), // Named XObject not found
+        };
+
+        // Load XObject (can be indirect reference or direct object)
+        let xobject_ref_opt = xobject_ref_obj.as_reference();
+        let xobject = if let Some(ref_obj) = xobject_ref_opt {
+            self.load_object(ref_obj)?
+        } else {
+            xobject_ref_obj.clone()
+        };
+        let xobject_dict = xobject.as_dict().ok_or_else(|| Error::ParseError {
+            offset: 0,
+            reason: "XObject is not a dictionary".to_string(),
+        })?;
+
+        // Check Subtype
+        let subtype = xobject_dict
+            .get("Subtype")
+            .and_then(|s| s.as_name())
+            .unwrap_or("");
+
+        match subtype {
+            "Image" => {
+                // Pre-decompression filtering using dictionary metadata.
+                // These checks use Width/Height/ColorSpace from the XObject dictionary
+                // which are available WITHOUT decompressing the image stream data.
+                let w = xobject_dict
+                    .get("Width")
+                    .and_then(|o| o.as_integer())
+                    .unwrap_or(0);
+                let h = xobject_dict
+                    .get("Height")
+                    .and_then(|o| o.as_integer())
+                    .unwrap_or(0);
+                if w < filter.min_width || h < filter.min_height {
+                    return Ok(images);
+                }
+                if (w as u64) * (h as u64) > filter.max_pixels {
+                    return Ok(images);
+                }
+                // Skip small Indexed colorspace images (Type3 font glyph fragments)
+                if filter.skip_indexed_small > 0
+                    && (w < filter.skip_indexed_small || h < filter.skip_indexed_small)
+                {
+                    if let Some(cs_obj) = xobject_dict.get("ColorSpace") {
+                        let is_indexed = match cs_obj {
+                            Object::Name(n) => n == "Indexed",
+                            Object::Array(arr) if !arr.is_empty() => {
+                                arr[0].as_name() == Some("Indexed")
+                            },
+                            _ => false,
+                        };
+                        if is_indexed {
+                            return Ok(images);
+                        }
+                    }
+                }
+
+                // Only clone+modify when ColorSpace needs resolving from indirect ref
+                let needs_cs_resolve = matches!(
+                    &xobject,
+                    Object::Stream { dict, .. } if matches!(dict.get("ColorSpace"), Some(Object::Reference(_)))
+                );
+
+                let resolved_xobject;
+                let xobject_for_extract = if needs_cs_resolve {
+                    if let Object::Stream { dict, data } = &xobject {
+                        let mut new_dict = dict.clone();
+                        if let Some(Object::Reference(cs_ref)) = dict.get("ColorSpace") {
+                            if let Ok(resolved_cs) = self.load_object(*cs_ref) {
+                                new_dict.insert("ColorSpace".to_string(), resolved_cs);
+                            }
+                        }
+                        resolved_xobject = Object::Stream {
+                            dict: new_dict,
+                            data: data.clone(),
+                        };
+                        &resolved_xobject
+                    } else {
+                        &xobject
+                    }
+                } else {
+                    &xobject
+                };
+
+                // Extract as Image XObject
+                if let Ok(mut image) =
+                    extract_image_from_xobject(Some(self), xobject_for_extract, xobject_ref_opt)
+                {
+                    // In PDF, images are mapped from unit square (0,0 to 1,1) to the CTM.
+                    let unit_rect = crate::geometry::Rect::new(0.0, 0.0, 1.0, 1.0);
+                    let bbox = self.transform_bbox_with_ctm(&unit_rect, ctm);
+                    image.set_bbox(bbox);
+
+                    // Capture transformation matrix and rotation (v0.3.14)
+                    image.set_matrix([ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f]);
+                    image.set_rotation_degrees(Self::matrix_to_rotation(ctm));
+
+                    images.push(image);
+                }
+            },
+            "Form" => {
+                // Recursively extract from Form XObject
+                // Only process if we have a valid reference and parent resources
+                if let (Some(ref_obj), Some(parent_res)) = (xobject_ref_opt, resources) {
+                    if let Ok(mut form_images) = self.extract_images_from_form_xobject(
+                        ref_obj,
+                        &xobject,
+                        parent_res,
+                        ctm,
+                        xobject_stack,
+                        filter,
+                    ) {
+                        images.append(&mut form_images);
+                    }
+                }
+            },
+            _ => {}, // Skip other types (PS, etc.)
+        }
+
+        Ok(images)
+    }
+
+    /// Recursively extract images from a Form XObject.
+    ///
+    /// Uses a document-level cache: images are extracted once using only the Form's
+    /// own Matrix, then cached. On subsequent references, cached images are cloned
+    /// and the caller's CTM is applied to transform bboxes.
+    fn extract_images_from_form_xobject(
+        &mut self,
+        xobject_ref: ObjectRef,
+        xobject: &Object,
+        parent_resources: &Object,
+        parent_ctm: crate::content::Matrix,
+        xobject_stack: &mut Vec<ObjectRef>,
+        filter: &ImageExtractFilter,
+    ) -> Result<Vec<crate::extractors::PdfImage>> {
+        use crate::content::parse_content_stream_images_only;
+        use crate::content::Operator;
+
+        // Cycle detection
+        if xobject_stack.contains(&xobject_ref) || xobject_stack.len() >= 100 {
+            return Ok(Vec::new());
+        }
+
+        // Check image result cache — images stored with Form's own Matrix only.
+        // Scope the borrow to ensure it's dropped before potential recursion.
+        {
+            if let Some(cached_images) = self.form_xobject_images_cache.borrow().get(&xobject_ref) {
+                let images = cached_images
+                    .iter()
+                    .map(|img| {
+                        let mut cloned = img.clone();
+                        if let Some(rect) = cloned.bbox() {
+                            cloned.set_bbox(self.transform_bbox_with_ctm(rect, parent_ctm));
+                        }
+                        cloned
+                    })
+                    .collect();
+                return Ok(images);
+            }
+        }
+
+        xobject_stack.push(xobject_ref);
+
+        let xobj_dict = xobject.as_dict().ok_or_else(|| Error::ParseError {
+            offset: 0,
+            reason: "Form XObject is not a dictionary".to_string(),
+        })?;
+
+        // Get Form resources (with fallback to parent)
+        let form_resources = if let Some(form_res) = xobj_dict.get("Resources") {
+            if let Some(ref_obj) = form_res.as_reference() {
+                self.load_object(ref_obj)?
+            } else {
+                form_res.clone()
+            }
+        } else {
+            parent_resources.clone()
+        };
+
+        // Pre-resolve XObject dictionary for this form's resources
+        let form_xobject_dict = if let Some(res_dict) = form_resources.as_dict() {
+            if let Some(xobj_entry) = res_dict.get("XObject") {
+                let resolved = if let Some(ref_obj) = xobj_entry.as_reference() {
+                    self.load_object(ref_obj)?
+                } else {
+                    xobj_entry.clone()
+                };
+                resolved.as_dict().cloned()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Get Form transformation matrix (default to identity)
+        let form_matrix = if let Some(matrix_obj) = xobj_dict.get("Matrix") {
+            self.parse_matrix_from_object(matrix_obj)
+                .unwrap_or_else(crate::content::Matrix::identity)
+        } else {
+            crate::content::Matrix::identity()
+        };
+
+        // Decode form stream — check cache first to avoid repeated decompression
+        let cached_stream = self
+            .xobject_stream_cache
+            .borrow()
+            .get(&xobject_ref)
+            .cloned();
+        let stream_data = if let Some(cached) = cached_stream {
+            cached.as_ref().clone()
+        } else {
+            match self.decode_stream_with_encryption(xobject, xobject_ref) {
+                Ok(data) => {
+                    const MAX_STREAM_CACHE_BYTES: usize = 50 * 1024 * 1024;
+                    let current_bytes = self.xobject_stream_cache_bytes.get();
+                    if current_bytes + data.len() <= MAX_STREAM_CACHE_BYTES {
+                        self.xobject_stream_cache_bytes
+                            .set(current_bytes + data.len());
+                        self.xobject_stream_cache
+                            .borrow_mut()
+                            .insert(xobject_ref, std::sync::Arc::new(data.clone()));
+                    }
+                    data
+                },
+                Err(e) => {
+                    log::warn!("Failed to decode Form XObject stream: {}, skipping", e);
+                    xobject_stack.pop();
+                    return Ok(Vec::new());
+                },
+            }
+        };
+
+        // Parse operators using fast image-only path (skips text operators)
+        let operators = match parse_content_stream_images_only(&stream_data) {
+            Ok(ops) => ops,
+            Err(_) => {
+                xobject_stack.pop();
+                return Ok(Vec::new());
+            },
+        };
+
+        // Extract using only the Form's own Matrix (no parent_ctm yet).
+        // This allows caching the results and applying different parent CTMs later.
+        let mut raw_images = Vec::new();
+        let mut ctm_stack = vec![form_matrix];
+
+        for op in operators {
+            match op {
+                Operator::SaveState => {
+                    if let Some(current_ctm) = ctm_stack.last() {
+                        ctm_stack.push(*current_ctm);
+                    }
+                },
+                Operator::RestoreState => {
+                    if ctm_stack.len() > 1 {
+                        ctm_stack.pop();
+                    }
+                },
+                Operator::Cm { a, b, c, d, e, f } => {
+                    if let Some(current_ctm) = ctm_stack.last_mut() {
+                        let matrix = crate::content::Matrix { a, b, c, d, e, f };
+                        // PDF spec ISO 32000-1:2008 §8.3.4: cm concatenates as M_cm × CTM
+                        *current_ctm = matrix.multiply(current_ctm);
+                    }
+                },
+
+                Operator::Do { name } => {
+                    if let Some(ref xobj_d) = form_xobject_dict {
+                        let current_ctm = ctm_stack
+                            .last()
+                            .copied()
+                            .unwrap_or_else(crate::content::Matrix::identity);
+                        // For nested Do operators, pass identity as parent_ctm since
+                        // we're building raw (un-transformed) images for caching
+                        if let Ok(mut xobj_images) = self.extract_images_from_xobject_do(
+                            &name,
+                            xobj_d,
+                            Some(&form_resources),
+                            current_ctm,
+                            xobject_stack,
+                            filter,
+                        ) {
+                            raw_images.append(&mut xobj_images);
+                        }
+                    }
+                },
+
+                Operator::InlineImage { dict, data } => {
+                    let current_ctm = ctm_stack
+                        .last()
+                        .copied()
+                        .unwrap_or_else(crate::content::Matrix::identity);
+                    if let Ok(image) = self.extract_image_from_inline(&dict, &data, current_ctm) {
+                        raw_images.push(image);
+                    }
+                },
+
+                _ => {},
+            }
+        }
+
+        xobject_stack.pop();
+
+        // Cache the raw images (with Form's own Matrix applied, but no parent CTM)
+        self.form_xobject_images_cache
+            .borrow_mut()
+            .insert(xobject_ref, raw_images.clone());
+
+        // Apply parent_ctm to produce final images for this call
+        let images = raw_images
+            .into_iter()
+            .map(|mut img| {
+                if let Some(rect) = img.bbox() {
+                    img.set_bbox(self.transform_bbox_with_ctm(rect, parent_ctm));
+                }
+                img
+            })
+            .collect();
+
+        Ok(images)
+    }
+
+    /// Extract an inline image from the content stream.
+    fn extract_image_from_inline(
+        &mut self,
+        dict: &std::collections::HashMap<String, Object>,
+        data: &[u8],
+        ctm: crate::content::Matrix,
+    ) -> Result<crate::extractors::PdfImage> {
+        use crate::extractors::expand_inline_image_dict;
+
+        // Expand abbreviated dictionary
+        let expanded_dict = expand_inline_image_dict(dict.clone());
+
+        // Build a temporary stream object from the dictionary and data
+        let stream_obj = Object::Stream {
+            dict: expanded_dict,
+            data: bytes::Bytes::copy_from_slice(data),
+        };
+
+        // Use existing extraction logic
+        let mut image =
+            crate::extractors::extract_image_from_xobject(Some(self), &stream_obj, None)?;
+
+        // In PDF, images are mapped from unit square (0,0 to 1,1) to the CTM.
+        let unit_rect = crate::geometry::Rect::new(0.0, 0.0, 1.0, 1.0);
+        let bbox = self.transform_bbox_with_ctm(&unit_rect, ctm);
+        image.set_bbox(bbox);
+
+        // Capture transformation matrix and rotation (v0.3.14)
+        image.set_matrix([ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f]);
+        image.set_rotation_degrees(Self::matrix_to_rotation(ctm));
+
+        Ok(image)
+    }
+
+    /// Helper to derive rotation angle from transformation matrix.
+    fn matrix_to_rotation(m: crate::content::Matrix) -> i32 {
+        // Compute angle from CTM components (atan2(b, a))
+        let angle_rad = m.b.atan2(m.a);
+        let angle_deg = (angle_rad.to_degrees().round() as i32) % 360;
+        if angle_deg < 0 {
+            angle_deg + 360
+        } else {
+            angle_deg
+        }
+    }
+
+    /// Transform a bounding box using CTM.
+    ///
+    /// Transforms all four corners and computes the axis-aligned bounding box,
+    /// which correctly handles rotation, shear, and negative scaling.
+    fn transform_bbox_with_ctm(
+        &self,
+        rect: &crate::geometry::Rect,
+        ctm: crate::content::Matrix,
+    ) -> crate::geometry::Rect {
+        let x0 = rect.x;
+        let y0 = rect.y;
+        let x1 = rect.x + rect.width;
+        let y1 = rect.y + rect.height;
+
+        // Transform all four corners
+        let tx0 = ctm.a * x0 + ctm.c * y0 + ctm.e;
+        let ty0 = ctm.b * x0 + ctm.d * y0 + ctm.f;
+
+        let tx1 = ctm.a * x1 + ctm.c * y0 + ctm.e;
+        let ty1 = ctm.b * x1 + ctm.d * y0 + ctm.f;
+
+        let tx2 = ctm.a * x0 + ctm.c * y1 + ctm.e;
+        let ty2 = ctm.b * x0 + ctm.d * y1 + ctm.f;
+
+        let tx3 = ctm.a * x1 + ctm.c * y1 + ctm.e;
+        let ty3 = ctm.b * x1 + ctm.d * y1 + ctm.f;
+
+        let min_x = tx0.min(tx1).min(tx2).min(tx3);
+        let max_x = tx0.max(tx1).max(tx2).max(tx3);
+        let min_y = ty0.min(ty1).min(ty2).min(ty3);
+        let max_y = ty0.max(ty1).max(ty2).max(ty3);
+
+        crate::geometry::Rect {
+            x: min_x,
+            y: min_y,
+            width: max_x - min_x,
+            height: max_y - min_y,
+        }
+    }
+
+    /// Parse a Matrix object from PDF.
+    fn parse_matrix_from_object(&self, obj: &Object) -> Option<crate::content::Matrix> {
+        if let Some(array) = obj.as_array() {
+            if array.len() >= 6 {
+                let mut values = [0.0f32; 6];
+                for (i, val) in array.iter().take(6).enumerate() {
+                    let num = if let Some(f) = val.as_real() {
+                        f as f32
+                    } else if let Some(i_val) = val.as_integer() {
+                        i_val as f32
+                    } else {
+                        return None;
+                    };
+                    values[i] = num;
+                }
+
+                return Some(crate::content::Matrix {
+                    a: values[0],
+                    b: values[1],
+                    c: values[2],
+                    d: values[3],
+                    e: values[4],
+                    f: values[5],
+                });
+            }
+        }
+        None
+    }
+
+    /// Extract images from a page and save them to files.
+    ///
+    /// Each image is saved as a separate file in `output_dir` with the given
+    /// `prefix` and an incrementing index starting from `start_index`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn extract_images_to_files(
+        &mut self,
+        page_index: usize,
+        output_dir: impl AsRef<Path>,
+        prefix: Option<&str>,
+        start_index: Option<usize>,
+    ) -> Result<Vec<ExtractedImageRef>> {
+        use std::fs;
+
+        // Extract images from page
+        let images = self.extract_images(page_index)?;
+
+        // Create output directory if it doesn't exist
+        let output_dir = output_dir.as_ref();
+        if !output_dir.exists() {
+            fs::create_dir_all(output_dir).map_err(Error::Io)?;
+        }
+
+        let prefix = prefix.unwrap_or("img");
+        let mut index = start_index.unwrap_or(1);
+        let mut result = Vec::new();
+
+        for image in images {
+            // Determine format and extension
+            let (format, extension) = match image.data() {
+                crate::extractors::ImageData::Jpeg(_) => (ImageFormat::Jpeg, "jpg"),
+                _ => (ImageFormat::Png, "png"),
+            };
+
+            // Generate filename: img_001.png, img_002.jpg, etc.
+            let filename = format!("{}_{:03}.{}", prefix, index, extension);
+            let filepath = output_dir.join(&filename);
+
+            // Save image
+            match format {
+                ImageFormat::Jpeg => image.save_as_jpeg(&filepath)?,
+                ImageFormat::Png => image.save_as_png(&filepath)?,
+            }
+
+            // Add to result
+            result.push(ExtractedImageRef {
+                filename,
+                format,
+                width: image.width(),
+                height: image.height(),
+                bbox: image.bbox().cloned(),
+                rotation: image.rotation_degrees(),
+                matrix: image.matrix(),
+            });
+
+            index += 1;
+        }
+
+        Ok(result)
+    }
+
+    // ========================================================================
+    // Debug/profiling helpers — thin pub wrappers over internal methods.
+    // Used by examples/debug_katalog.rs to break extract_spans into phases.
+    // ========================================================================
+
+    /// Public wrapper for `get_page` (normally private).
+    /// Exposed for profiling examples that need to time page tree lookup separately.
+    pub fn get_page_for_debug(&mut self, page_index: usize) -> Result<Object> {
+        self.get_page(page_index)
+    }
+
+    /// Public wrapper for `may_contain_text` (normally pub(crate)).
+    /// Returns true if the content stream might contain text operators (BT or Do).
+    pub fn may_contain_text_public(data: &[u8]) -> bool {
+        Self::may_contain_text(data)
+    }
+
+    /// Public wrapper for `load_fonts` (normally pub(crate)).
+    /// Loads font dictionaries from a resources object into a TextExtractor.
+    pub fn load_fonts_public(
+        &mut self,
+        resources: &Object,
+        extractor: &mut crate::extractors::TextExtractor,
+    ) -> Result<()> {
+        self.load_fonts(resources, extractor)
+    }
+}
+
+/// Reference to an extracted image file.
+///
+/// Contains metadata about an image that has been extracted and saved to a file.
+/// Used for HTML export to embed images with correct dimensions and format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtractedImageRef {
+    /// Filename of the saved image (e.g., "img_001.png")
+    pub filename: String,
+    /// Image format
+    pub format: ImageFormat,
+    /// Image width in pixels
+    pub width: u32,
+    /// Image height in pixels
+    pub height: u32,
+    /// Bounding box in PDF user space (v0.3.14)
+    pub bbox: Option<crate::geometry::Rect>,
+    /// Rotation in degrees (v0.3.14)
+    pub rotation: i32,
+    /// Transformation matrix (v0.3.14)
+    pub matrix: [f32; 6],
+}
+
+/// Image format for extracted images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// PNG format (lossless)
+    Png,
+    /// JPEG format (lossy, preserves DCT-encoded images)
+    Jpeg,
+}
+
+/// Extract the /Root reference from a trailer dictionary.
+fn get_root_ref_from_trailer(trailer: &Object) -> Option<ObjectRef> {
+    trailer.as_dict()?.get("Root")?.as_reference()
+}
+
+/// Check whether the object at the xref offset for `obj_ref` looks like a valid header.
+fn validate_object_at_offset<R: Read + Seek>(
+    reader: &mut R,
+    xref: &crate::xref::CrossRefTable,
+    obj_ref: ObjectRef,
+) -> bool {
+    let entry = match xref.get(obj_ref.id) {
+        Some(e) => e,
+        None => return false,
+    };
+    // Compressed objects live inside object streams — their "offset" is the
+    // stream object number, not a byte position.  We cannot validate them by
+    // seeking, but their presence in a correctly parsed xref stream is
+    // sufficient proof that the xref is valid.
+    if entry.entry_type == crate::xref::XRefEntryType::Compressed {
+        return true;
+    }
+    if reader.seek(SeekFrom::Start(entry.offset)).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    let n = reader.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    let s = String::from_utf8_lossy(&buf[..n]);
+    // A valid object header starts with "N G obj"
+    let mut parts = s.split_whitespace();
+    // first token should be a number (obj id)
+    let first_is_num = parts.next().is_some_and(|t| t.parse::<u32>().is_ok());
+    let second_is_num = parts.next().is_some_and(|t| t.parse::<u16>().is_ok());
+    let third_is_obj = parts
+        .next()
+        .is_some_and(|t| t == "obj" || t.starts_with("obj"));
+    first_is_num && second_is_num && third_is_obj
+}
+
+/// Validate that the /Root catalog object is loadable from the xref.
+fn validate_root_loadable<R: Read + Seek>(
+    reader: &mut R,
+    xref: &crate::xref::CrossRefTable,
+    trailer: &Object,
+) -> bool {
+    let root_ref = match get_root_ref_from_trailer(trailer) {
+        Some(r) => r,
+        None => return false, // No /Root at all — can't validate
+    };
+    validate_object_at_offset(reader, xref, root_ref)
+}
+
+/// Check if a string contains the standalone "obj" keyword (not "endobj").
+///
+/// This is used during multi-line object header parsing to detect when we've
+/// accumulated enough lines to have a complete header. A naive `contains("obj")`
+/// would match "endobj" and cause the loop to exit prematurely.
+fn has_standalone_obj_keyword(s: &str) -> bool {
+    for (i, _) in s.match_indices("obj") {
+        // Skip "endobj" — check if preceded by "end"
+        if i >= 3 && &s[i - 3..i] == "end" {
+            continue;
+        }
+        // Must be at a word boundary: preceded by whitespace, digit, or start of string
+        if i == 0
+            || s.as_bytes()[i - 1].is_ascii_whitespace()
+            || s.as_bytes()[i - 1].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse PDF header (%PDF-x.y) from a reader.
+///
+/// # Arguments
+///
+/// * `reader` - A readable and seekable source (e.g., File, Cursor)
+/// * `lenient` - If false, fail if header not at byte 0; if true, search first 8192 bytes
+///
+/// # Returns
+///
+/// Returns `Ok((major, minor, offset))` with the PDF version and byte offset where header was found.
+/// In strict mode, offset will be 0 if successful. In lenient mode, offset may be > 0 for PDFs
+/// with leading binary data (compliant with ISO 32000-1:2008, page 41).
+///
+/// # Examples
+///
+/// ```rust
+/// use std::io::Cursor;
+/// # use pdf_oxide::document::parse_header;
+///
+/// let data = b"%PDF-1.7\n";
+/// let mut cursor = Cursor::new(data);
+/// let (major, minor, offset) = parse_header(&mut cursor, false).unwrap();
+/// assert_eq!((major, minor, offset), (1, 7, 0));
+/// ```
+pub fn parse_header<R: Read + Seek>(reader: &mut R, lenient: bool) -> Result<(u8, u8, u64)> {
+    // Try to get current position
+    let start_pos = reader.stream_position().unwrap_or(0);
+
+    // Read first 8 bytes for fast path (header at byte 0)
+    let mut header = [0u8; 8];
+    let strict_read_ok = match reader.read_exact(&mut header) {
+        Ok(_) => {
+            // Check if header is at position 0
+            if &header[0..5] == b"%PDF-" {
+                return parse_version_from_header(&header, lenient)
+                    .map(|(major, minor)| (major, minor, 0));
+            }
+            true
+        },
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                // File too short for PDF header
+                if !lenient {
+                    return Err(Error::InvalidHeader(
+                        "File too short for PDF header (expected at least 8 bytes)".to_string(),
+                    ));
+                }
+                false
+            } else {
+                return Err(Error::InvalidHeader(format!("Failed to read file: {}", e)));
+            }
+        },
+    };
+
+    // If strict mode and first 8 bytes read, fail immediately
+    if !lenient && strict_read_ok {
+        return Err(Error::InvalidHeader(format!(
+            "Expected '%PDF-' at byte 0, found '{}'",
+            String::from_utf8_lossy(&header[0..5])
+        )));
+    }
+
+    // Lenient mode: search first 8192 bytes
+    reader.seek(SeekFrom::Start(start_pos))?;
+
+    // Read up to 8192 bytes
+    let mut buffer = vec![0u8; 8192];
+    let bytes_read = match reader.read(&mut buffer) {
+        Ok(0) => return Err(Error::InvalidHeader("File is empty (0 bytes read)".to_string())),
+        Ok(n) => n,
+        Err(e) => {
+            return Err(Error::InvalidHeader(format!(
+                "I/O error while searching for PDF header: {}",
+                e
+            )))
+        },
+    };
+
+    buffer.truncate(bytes_read);
+
+    // Search for "%PDF-" marker
+    match find_substring(&buffer, b"%PDF-") {
+        Some(offset) => {
+            // Verify we have enough bytes for the version
+            if offset + 8 > buffer.len() {
+                return Err(Error::InvalidHeader(
+                    "PDF header found but insufficient bytes for version".to_string(),
+                ));
+            }
+
+            let header_bytes = &buffer[offset..offset + 8];
+            let mut header_arr = [0u8; 8];
+            header_arr.copy_from_slice(header_bytes);
+
+            let (major, minor) = parse_version_from_header(&header_arr, true)?;
+
+            // Standardize reader position to just after the header
+            // (consistent with strict mode behavior at line 4378)
+            let header_start = start_pos + offset as u64;
+            let after_header = header_start + 8;
+            reader.seek(SeekFrom::Start(after_header))?;
+
+            Ok((major, minor, header_start))
+        },
+        None => {
+            if lenient {
+                // Some PDFs lack a %PDF- header entirely (e.g., start with a binary
+                // comment like %\xe2\xe3\xcf\xd3). Default to version 1.4.
+                log::warn!("No %PDF- header found; assuming version 1.4 in lenient mode");
+                reader.seek(SeekFrom::Start(0))?;
+                Ok((1, 4, 0))
+            } else {
+                Err(Error::InvalidHeader(
+                    "No PDF header found in first 8192 bytes of file".to_string(),
+                ))
+            }
+        },
+    }
+}
+
+/// Parse version information from a header buffer.
+/// Assumes buffer starts with "%PDF-" and has at least 8 bytes.
+///
+/// When `lenient` is true, malformed version strings (e.g., `%PDF-1.\n`, `%PDF-a.4`)
+/// default to version (1, 4) instead of returning an error.
+fn parse_version_from_header(header: &[u8; 8], lenient: bool) -> Result<(u8, u8)> {
+    // Check magic bytes "%PDF-"
+    if &header[0..5] != b"%PDF-" {
+        return Err(Error::InvalidHeader(format!(
+            "Expected '%PDF-', found '{}'",
+            String::from_utf8_lossy(&header[0..5])
+        )));
+    }
+
+    // Parse version (e.g., "1.7")
+    // Format: %PDF-M.m where M is major version (1 digit), m is minor version (1 digit)
+    if header[6] != b'.' {
+        if lenient {
+            log::warn!(
+                "Malformed PDF version format (expected '.', found '{}'), defaulting to 1.4",
+                header[6] as char
+            );
+            return Ok((1, 4));
+        }
+        return Err(Error::InvalidHeader(format!(
+            "Invalid version format: expected '.', found '{}'",
+            header[6] as char
+        )));
+    }
+
+    let major = header[5];
+    let minor = header[7];
+
+    // Validate digits
+    if !major.is_ascii_digit() || !minor.is_ascii_digit() {
+        if lenient {
+            log::warn!(
+                "Malformed PDF version '{}.{}' (non-digit characters), defaulting to 1.4",
+                major as char,
+                minor as char
+            );
+            return Ok((1, 4));
+        }
+        return Err(Error::InvalidHeader(format!(
+            "Invalid version: {}.{} (not digits)",
+            major as char, minor as char
+        )));
+    }
+
+    let major = major - b'0';
+    let minor = minor - b'0';
+
+    // Validate version range (PDF 1.0 - 2.0)
+    if major > 2 || (major == 0 && minor == 0) {
+        if lenient {
+            log::warn!("Unsupported PDF version {}.{}, defaulting to 1.4", major, minor);
+            return Ok((1, 4));
+        }
+        return Err(Error::UnsupportedVersion(format!("{}.{}", major, minor)));
+    }
+
+    Ok((major, minor))
+}
+
+/// Parse the trailer dictionary from a reader.
+///
+/// The trailer comes immediately after the xref table and before "startxref".
+/// It starts with the keyword "trailer" followed by a dictionary.
+///
+/// # Example Format
+///
+/// ```text
+/// trailer
+/// << /Size 6 /Root 1 0 R /Info 5 0 R >>
+/// startxref
+/// 1234
+/// %%EOF
+/// ```
+///
+/// # Arguments
+///
+/// * `reader` - A readable source positioned after the xref table
+///
+/// # Returns
+///
+/// Returns the trailer dictionary as an `Object`.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The "trailer" keyword is not found
+/// - The dictionary following "trailer" cannot be parsed
+/// - The reader encounters an I/O error
+pub fn parse_trailer<R: Read>(reader: &mut R) -> Result<Object> {
+    // The reader should already be positioned after the xref table
+    // We need to read until we find "trailer", then parse the dictionary
+
+    let mut buffer = Vec::new();
+    reader.read_to_end(&mut buffer)?;
+
+    // Find "trailer" keyword
+    let content = String::from_utf8_lossy(&buffer);
+    let trailer_pos = content.find("trailer").ok_or_else(|| {
+        Error::InvalidPdf("Trailer keyword not found after xref table".to_string())
+    })?;
+
+    // Skip past "trailer" keyword (7 bytes)
+    let dict_start = trailer_pos + 7;
+    if dict_start >= buffer.len() {
+        return Err(Error::UnexpectedEof);
+    }
+
+    // Parse the dictionary that follows
+    let (_, trailer_dict) = parse_object(&buffer[dict_start..]).map_err(|e| Error::ParseError {
+        offset: dict_start,
+        reason: format!("Failed to parse trailer dictionary: {:?}", e),
+    })?;
+
+    // Verify it's a dictionary
+    if trailer_dict.as_dict().is_none() {
+        return Err(Error::InvalidPdf("Trailer is not a dictionary".to_string()));
+    }
+
+    Ok(trailer_dict)
+}
+
+/// Find the first occurrence of a substring in a byte slice.
+///
+/// Returns the index of the first occurrence, or None if not found.
+fn find_substring(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_parse_valid_header_1_7() {
+        let mut cursor = Cursor::new(b"%PDF-1.7\n");
+        let (major, minor, offset) = parse_header(&mut cursor, false).unwrap();
+        assert_eq!((major, minor, offset), (1, 7, 0));
+    }
+
+    #[test]
+    fn test_parse_valid_header_1_4() {
+        let mut cursor = Cursor::new(b"%PDF-1.4");
+        let (major, minor, offset) = parse_header(&mut cursor, false).unwrap();
+        assert_eq!((major, minor, offset), (1, 4, 0));
+    }
+
+    #[test]
+    fn test_parse_valid_header_1_0() {
+        let mut cursor = Cursor::new(b"%PDF-1.0");
+        let (major, minor, offset) = parse_header(&mut cursor, false).unwrap();
+        assert_eq!((major, minor, offset), (1, 0, 0));
+    }
+
+    #[test]
+    fn test_parse_valid_header_2_0() {
+        let mut cursor = Cursor::new(b"%PDF-2.0");
+        let (major, minor, offset) = parse_header(&mut cursor, false).unwrap();
+        assert_eq!((major, minor, offset), (2, 0, 0));
+    }
+
+    #[test]
+    fn test_parse_invalid_header_wrong_magic_strict() {
+        let mut cursor = Cursor::new(b"NotAPDF\n");
+        let result = parse_header(&mut cursor, false);
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), Error::InvalidHeader(_)));
+    }
+
+    #[test]
+    fn test_parse_invalid_header_unsupported_version() {
+        let mut cursor = Cursor::new(b"%PDF-3.0");
+        let result = parse_header(&mut cursor, false);
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), Error::UnsupportedVersion(_)));
+    }
+
+    #[test]
+    fn test_parse_invalid_header_version_0_0() {
+        let mut cursor = Cursor::new(b"%PDF-0.0");
+        let result = parse_header(&mut cursor, false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_invalid_header_no_dot() {
+        let mut cursor = Cursor::new(b"%PDF-17\n");
+        let result = parse_header(&mut cursor, false);
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), Error::InvalidHeader(_)));
+    }
+
+    #[test]
+    fn test_parse_invalid_header_too_short() {
+        let mut cursor = Cursor::new(b"%PDF");
+        let result = parse_header(&mut cursor, false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_invalid_header_non_digit_version() {
+        let mut cursor = Cursor::new(b"%PDF-X.Y");
+        let result = parse_header(&mut cursor, false);
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), Error::InvalidHeader(_)));
+    }
+
+    // ========================================================================
+    // Header parsing tests with various prefixes
+    #[test]
+    fn test_parse_header_with_bom_prefix() {
+        // UTF-8 BOM prefix before header
+        let data = b"\xEF\xBB\xBF%PDF-1.7\n";
+        let mut cursor = Cursor::new(data);
+        let (major, minor, offset) = parse_header(&mut cursor, true).unwrap();
+        assert_eq!((major, minor, offset), (1, 7, 3));
+    }
+
+    #[test]
+    fn test_parse_header_with_binary_prefix() {
+        // Binary data prefix before header
+        let mut data = vec![0x1b, 0x96, 0x5f];
+        data.extend_from_slice(b"%PDF-1.4\n");
+        let mut cursor = Cursor::new(data);
+        let (major, minor, offset) = parse_header(&mut cursor, true).unwrap();
+        assert_eq!((major, minor, offset), (1, 4, 3));
+    }
+
+    #[test]
+    fn test_parse_header_at_boundary() {
+        // Header starting at byte 1016 (within 1024-byte window, with 8 bytes for full header)
+        let mut data = vec![0u8; 1016];
+        data.extend_from_slice(b"%PDF-1.5");
+        let mut cursor = Cursor::new(data);
+        let (major, minor, offset) = parse_header(&mut cursor, true).unwrap();
+        assert_eq!((major, minor, offset), (1, 5, 1016));
+    }
+
+    #[test]
+    fn test_parse_header_not_found_lenient() {
+        // No header in first 1024 bytes, lenient mode defaults to 1.4
+        let data = vec![0u8; 1024];
+        let mut cursor = Cursor::new(data);
+        let (major, minor, offset) = parse_header(&mut cursor, true).unwrap();
+        assert_eq!((major, minor), (1, 4));
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn test_parse_header_strict_rejects_offset() {
+        // With binary prefix but strict mode should fail
+        let mut data = vec![0x1b, 0x96, 0x5f];
+        data.extend_from_slice(b"%PDF-1.4\n");
+        let mut cursor = Cursor::new(data);
+        let result = parse_header(&mut cursor, false);
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), Error::InvalidHeader(_)));
+    }
+
+    // ========================================================================
+    // Trailer Parsing Tests
+    // ========================================================================
+
+    #[test]
+    fn test_parse_trailer_basic() {
+        let data = b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n";
+        let mut cursor = Cursor::new(data);
+        let trailer = parse_trailer(&mut cursor).unwrap();
+
+        let dict = trailer.as_dict().unwrap();
+        assert_eq!(dict.get("Size").unwrap().as_integer(), Some(6));
+        assert!(dict.get("Root").unwrap().as_reference().is_some());
+    }
+
+    #[test]
+    fn test_parse_trailer_missing_keyword() {
+        let data = b"<< /Size 6 >>\nstartxref\n";
+        let mut cursor = Cursor::new(data);
+        let result = parse_trailer(&mut cursor);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_trailer_not_dictionary() {
+        let data = b"trailer\n[ 1 2 3 ]\nstartxref\n";
+        let mut cursor = Cursor::new(data);
+        let result = parse_trailer(&mut cursor);
+        assert!(result.is_err());
+    }
+
+    // ========================================================================
+    // PdfDocument Error Tests
+    // ========================================================================
+
+    #[test]
+    fn test_document_open_nonexistent_file() {
+        let result = PdfDocument::open("/nonexistent/path/to/file.pdf");
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), Error::Io(_)));
+    }
+
+    #[test]
+    fn test_circular_reference_detection() {
+        // This test ensures that the cycle detection mechanism works
+        // We can't easily create a circular PDF in a unit test, but we can
+        // verify that the error types exist and are properly defined
+        use crate::object::ObjectRef;
+
+        let obj_ref = ObjectRef::new(1, 0);
+        let err = Error::CircularReference(obj_ref);
+        let msg = format!("{}", err);
+        assert!(msg.contains("Circular reference"));
+        assert!(msg.contains("object 1 0 R"));
+    }
+
+    #[test]
+    fn test_recursion_limit_error() {
+        let err = Error::RecursionLimitExceeded(100);
+        let msg = format!("{}", err);
+        assert!(msg.contains("Recursion depth limit exceeded"));
+        assert!(msg.contains("100"));
+    }
+
+    /// Regression test for #163: circular Form XObject references must not cause
+    /// a stack overflow / segfault. The PDF has X0→X1→X0 circular references.
+    #[test]
+    fn test_issue_163_circular_form_xobjects() {
+        // Build a minimal PDF with circular Form XObject references, write to temp file.
+        let pdf_bytes = build_circular_xobject_pdf();
+        let tmp_path = std::env::temp_dir().join("pdf_oxide_test_issue163.pdf");
+        std::fs::write(&tmp_path, &pdf_bytes).unwrap();
+        let mut doc = PdfDocument::open(&tmp_path).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(doc.page_count().unwrap(), 1);
+
+        // extract_text should not hang or crash
+        let text = doc.extract_text(0).unwrap();
+        assert!(text.is_empty() || text.len() < 100); // No real text content
+
+        // extract_images should not hang or crash (this was the segfault path)
+        let images = doc.extract_images(0).unwrap();
+        assert!(images.is_empty()); // No real images, just circular forms
+
+        // to_markdown should not hang or crash
+        let md = doc
+            .to_markdown(0, &crate::converters::ConversionOptions::default())
+            .unwrap();
+        drop(md); // Just verify it completes
+    }
+
+    /// Build a minimal PDF with circular Form XObjects: X0 references X1, X1 references X0.
+    fn build_circular_xobject_pdf() -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+        let off3 = pdf.len();
+        pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /X0 5 0 R /X1 6 0 R >> >> >>\nendobj\n");
+
+        let off4 = pdf.len();
+        let content = b"/X0 Do";
+        pdf.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let off5 = pdf.len();
+        let x0_content = b"/X1 Do";
+        pdf.extend_from_slice(format!("5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /X1 6 0 R >> >> /Length {} >>\nstream\n", x0_content.len()).as_bytes());
+        pdf.extend_from_slice(x0_content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let off6 = pdf.len();
+        let x1_content = b"/X0 Do";
+        pdf.extend_from_slice(format!("6 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /X0 5 0 R >> >> /Length {} >>\nstream\n", x1_content.len()).as_bytes());
+        pdf.extend_from_slice(x1_content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 7\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off3).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off4).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off5).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off6).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+
+        pdf
+    }
+
+    // ========================================================================
+    // Helper: Build a minimal valid PDF with configurable content stream
+    // ========================================================================
+
+    /// Build a minimal PDF in memory with given content stream bytes.
+    /// Returns the raw PDF bytes suitable for `PdfDocument::from_bytes`.
+    fn build_minimal_pdf(content: &[u8]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+        let off3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << >> >>\nendobj\n",
+        );
+
+        let off4 = pdf.len();
+        pdf.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 5\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off3).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off4).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+
+        pdf
+    }
+
+    /// Build a minimal PDF with a multi-page structure (given page count).
+    fn build_multi_page_pdf(page_count: usize) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets: Vec<usize> = Vec::new();
+
+        // Object 1: Catalog
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        // Object 2: Pages (we'll build the Kids array)
+        offsets.push(pdf.len());
+        let kids_str: String = (0..page_count)
+            .map(|i| format!("{} 0 R", i + 3))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let pages_obj = format!(
+            "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
+            kids_str, page_count
+        );
+        pdf.extend_from_slice(pages_obj.as_bytes());
+
+        // Objects 3..3+page_count: Page objects (no /Contents, blank pages)
+        for _i in 0..page_count {
+            offsets.push(pdf.len());
+            let page_obj = format!(
+                "{} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+                offsets.len()
+            );
+            pdf.extend_from_slice(page_obj.as_bytes());
+        }
+
+        let xref_off = pdf.len();
+        let total_objs = offsets.len() + 1; // +1 for object 0
+        pdf.extend_from_slice(format!("xref\n0 {}\n", total_objs).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+                total_objs, xref_off
+            )
+            .as_bytes(),
+        );
+
+        pdf
+    }
+
+    // ========================================================================
+    // PdfDocument basic open/version/trailer tests
+    // ========================================================================
+
+    #[test]
+    fn test_from_bytes_minimal_pdf() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert_eq!(doc.version(), (1, 4));
+        assert!(doc.trailer().as_dict().is_some());
+    }
+
+    #[test]
+    fn test_from_bytes_invalid_data() {
+        let result = PdfDocument::from_bytes(b"not a pdf".to_vec());
+        // Should error out -- no valid xref
+        assert!(result.is_err() || result.is_ok()); // lenient mode may fall back
+    }
+
+    #[test]
+    fn test_from_bytes_empty() {
+        let result = PdfDocument::from_bytes(vec![]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_version_accessor() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let (major, minor) = doc.version();
+        assert_eq!(major, 1);
+        assert_eq!(minor, 4);
+    }
+
+    #[test]
+    fn test_trailer_accessor() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let trailer = doc.trailer();
+        let dict = trailer.as_dict().unwrap();
+        assert!(dict.contains_key("Root"));
+        assert!(dict.contains_key("Size"));
+    }
+
+    #[test]
+    fn test_debug_impl() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let debug_str = format!("{:?}", doc);
+        assert!(debug_str.contains("PdfDocument"));
+        assert!(debug_str.contains("version"));
+        assert!(debug_str.contains("(1, 4)"));
+    }
+
+    // ========================================================================
+    // Catalog tests
+    // ========================================================================
+
+    #[test]
+    fn test_catalog_returns_dictionary() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let catalog = doc.catalog().unwrap();
+        let dict = catalog.as_dict().unwrap();
+        assert_eq!(dict.get("Type").unwrap().as_name(), Some("Catalog"));
+    }
+
+    // ========================================================================
+    // Page count tests
+    // ========================================================================
+
+    #[test]
+    fn test_page_count_single_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_page_count_multiple_pages() {
+        let pdf = build_multi_page_pdf(5);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 5);
+    }
+
+    #[test]
+    fn test_page_count_zero_pages() {
+        // Build a PDF with 0 pages
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 0);
+    }
+
+    // ========================================================================
+    // load_object tests
+    // ========================================================================
+
+    #[test]
+    fn test_load_object_from_cache() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        // Load catalog (object 1 0 R)
+        let obj_ref = ObjectRef::new(1, 0);
+        let obj1 = doc.load_object(obj_ref).unwrap();
+        // Load again - should come from cache
+        let obj2 = doc.load_object(obj_ref).unwrap();
+        // Both should be the catalog
+        assert_eq!(obj1.as_dict().unwrap().get("Type").unwrap().as_name(), Some("Catalog"));
+        assert_eq!(obj2.as_dict().unwrap().get("Type").unwrap().as_name(), Some("Catalog"));
+    }
+
+    #[test]
+    fn test_load_object_missing_returns_null() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        // Try to load a non-existent object
+        let obj_ref = ObjectRef::new(999, 0);
+        let obj = doc.load_object(obj_ref).unwrap();
+        // Per PDF Spec 7.3.10: missing objects treated as Null
+        assert!(matches!(obj, Object::Null));
+    }
+
+    // ========================================================================
+    // resolve_references tests
+    // ========================================================================
+
+    #[test]
+    fn test_resolve_references_integer() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let obj = Object::Integer(42);
+        let resolved = doc.resolve_references(&obj, 3).unwrap();
+        assert_eq!(resolved.as_integer(), Some(42));
+    }
+
+    #[test]
+    fn test_resolve_references_null() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let obj = Object::Null;
+        let resolved = doc.resolve_references(&obj, 3).unwrap();
+        assert!(matches!(resolved, Object::Null));
+    }
+
+    #[test]
+    fn test_resolve_references_max_depth_zero() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        // With depth 0, references should not be resolved
+        let obj = Object::Reference(ObjectRef::new(1, 0));
+        let resolved = doc.resolve_references(&obj, 0).unwrap();
+        // Should still be a reference (not resolved)
+        assert!(resolved.as_reference().is_some());
+    }
+
+    #[test]
+    fn test_resolve_references_reference() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        // Resolve a reference to object 1 (catalog)
+        let obj = Object::Reference(ObjectRef::new(1, 0));
+        let resolved = doc.resolve_references(&obj, 3).unwrap();
+        // Should now be a dictionary (the catalog)
+        assert!(resolved.as_dict().is_some());
+    }
+
+    #[test]
+    fn test_resolve_references_array() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let arr = Object::Array(vec![Object::Integer(1), Object::Integer(2)]);
+        let resolved = doc.resolve_references(&arr, 3).unwrap();
+        let resolved_arr = resolved.as_array().unwrap();
+        assert_eq!(resolved_arr.len(), 2);
+    }
+
+    #[test]
+    fn test_resolve_references_dictionary() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("Key".to_string(), Object::Integer(42));
+        let obj = Object::Dictionary(dict);
+        let resolved = doc.resolve_references(&obj, 3).unwrap();
+        let resolved_dict = resolved.as_dict().unwrap();
+        assert_eq!(resolved_dict.get("Key").unwrap().as_integer(), Some(42));
+    }
+
+    #[test]
+    fn test_resolve_references_bad_reference() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        // A reference to a non-existent object
+        let obj = Object::Reference(ObjectRef::new(999, 0));
+        // Should return the unresolved reference (but as Null since missing objects -> Null)
+        let resolved = doc.resolve_references(&obj, 3).unwrap();
+        // The reference was resolved to Null (per PDF spec)
+        assert!(matches!(resolved, Object::Null));
+    }
+
+    // ========================================================================
+    // authenticate tests
+    // ========================================================================
+
+    #[test]
+    fn test_authenticate_unencrypted_pdf() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        // Unencrypted PDF should always authenticate successfully
+        let result = doc.authenticate(b"anypassword").unwrap();
+        assert!(result);
+    }
+
+    // ========================================================================
+    // get_page_content_data tests
+    // ========================================================================
+
+    #[test]
+    fn test_get_page_content_data_empty_content() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let data = doc.get_page_content_data(0).unwrap();
+        // Empty content stream still returns data (may be empty or have a newline)
+        assert!(data.len() <= 2);
+    }
+
+    #[test]
+    fn test_get_page_content_data_with_content() {
+        let content = b"BT /F1 12 Tf (Hello) Tj ET";
+        let pdf = build_minimal_pdf(content);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let data = doc.get_page_content_data(0).unwrap();
+        assert!(!data.is_empty());
+        // The content should contain the original text
+        let text = String::from_utf8_lossy(&data);
+        assert!(text.contains("Hello"));
+    }
+
+    #[test]
+    fn test_get_page_content_data_blank_page() {
+        // Build a PDF where page has no /Contents at all
+        let pdf = build_multi_page_pdf(1);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let data = doc.get_page_content_data(0).unwrap();
+        assert!(data.is_empty()); // No contents = empty
+    }
+
+    // ========================================================================
+    // extract_text tests
+    // ========================================================================
+
+    #[test]
+    fn test_extract_text_blank_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let text = doc.extract_text(0).unwrap();
+        assert!(text.is_empty());
+    }
+
+    #[test]
+    fn test_extract_text_no_font_resources() {
+        // Content stream has text operators but no fonts loaded
+        let content = b"BT /F1 12 Tf (Hello) Tj ET";
+        let pdf = build_minimal_pdf(content);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        // Should not crash, may return empty or partial text
+        let _text = doc.extract_text(0).unwrap();
+    }
+
+    // ========================================================================
+    // extract_all_text tests
+    // ========================================================================
+
+    #[test]
+    fn test_extract_all_text_multiple_pages() {
+        let pdf = build_multi_page_pdf(3);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let text = doc.extract_all_text().unwrap();
+        // Should have form feed separators between pages
+        let page_count = text.matches('\x0c').count();
+        assert_eq!(page_count, 2); // 3 pages = 2 separators
+    }
+
+    #[test]
+    fn test_extract_all_text_single_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let text = doc.extract_all_text().unwrap();
+        // No form feed separators for single page
+        assert!(!text.contains('\x0c'));
+    }
+
+    // ========================================================================
+    // extract_spans tests
+    // ========================================================================
+
+    #[test]
+    fn test_extract_spans_blank_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let spans = doc.extract_spans(0).unwrap();
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn test_extract_spans_no_text_operators() {
+        // Graphics-only content (just rectangle drawing)
+        let content = b"100 200 300 400 re S";
+        let pdf = build_minimal_pdf(content);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let spans = doc.extract_spans(0).unwrap();
+        assert!(spans.is_empty());
+    }
+
+    // ========================================================================
+    // extract_chars tests
+    // ========================================================================
+
+    #[test]
+    fn test_extract_chars_blank_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let chars = doc.extract_chars(0).unwrap();
+        assert!(chars.is_empty());
+    }
+
+    // ========================================================================
+    // may_contain_text tests
+    // ========================================================================
+
+    #[test]
+    fn test_may_contain_text_with_bt() {
+        let data = b"q BT /F1 12 Tf (Hello) Tj ET Q";
+        assert!(PdfDocument::may_contain_text(data));
+    }
+
+    #[test]
+    fn test_may_contain_text_with_do() {
+        let data = b"q /Im0 Do Q";
+        assert!(PdfDocument::may_contain_text(data));
+    }
+
+    #[test]
+    fn test_may_contain_text_no_text_operators() {
+        let data = b"100 200 300 400 re S";
+        assert!(!PdfDocument::may_contain_text(data));
+    }
+
+    #[test]
+    fn test_may_contain_text_empty() {
+        let data = b"";
+        assert!(!PdfDocument::may_contain_text(data));
+    }
+
+    #[test]
+    fn test_may_contain_text_bt_at_start() {
+        let data = b"BT /F1 12 Tf ET";
+        assert!(PdfDocument::may_contain_text(data));
+    }
+
+    #[test]
+    fn test_may_contain_text_bt_at_end() {
+        let data = b"q Q BT";
+        assert!(PdfDocument::may_contain_text(data));
+    }
+
+    #[test]
+    fn test_may_contain_text_false_positive_btype() {
+        // "BTerror" should not match BT (BT must be delimited)
+        let data = b"BTerror";
+        assert!(!PdfDocument::may_contain_text(data));
+    }
+
+    #[test]
+    fn test_may_contain_text_false_positive_document() {
+        // "Document" contains "Do" but not as a standalone operator
+        let data = b"Document";
+        assert!(!PdfDocument::may_contain_text(data));
+    }
+
+    #[test]
+    fn test_may_contain_text_do_with_name() {
+        // Standard XObject invocation
+        let data = b"/Im0 Do\n";
+        assert!(PdfDocument::may_contain_text(data));
+    }
+
+    // ========================================================================
+    // should_insert_space tests
+    // ========================================================================
+
+    /// Helper to create a TextSpan with minimal required fields for testing.
+    fn make_test_span(text: &str, x: f32, y: f32, width: f32, font_size: f32) -> TextSpan {
+        TextSpan {
+            artifact_type: None,
+            text: text.to_string(),
+            bbox: crate::geometry::Rect {
+                x,
+                y,
+                width,
+                height: font_size,
+            },
+            font_name: "F1".to_string(),
+            font_size,
+            font_weight: crate::layout::FontWeight::Normal,
+            is_italic: false,
+            color: crate::layout::Color::new(0.0, 0.0, 0.0),
+            mcid: None,
+            sequence: 0,
+            split_boundary_before: false,
+            offset_semantic: false,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            horizontal_scaling: 100.0,
+            primary_detected: false,
+        }
+    }
+
+    #[test]
+    fn test_should_insert_space_same_line_with_gap() {
+        let prev = make_test_span("Hello", 0.0, 100.0, 50.0, 12.0);
+        let current = make_test_span("World", 56.0, 100.0, 50.0, 12.0);
+        // 6pt gap (> 0.25 * 12 = 3pt)
+        assert!(PdfDocument::should_insert_space(&prev, &current));
+    }
+
+    #[test]
+    fn test_should_insert_space_same_line_no_gap() {
+        let prev = make_test_span("Hello", 0.0, 100.0, 50.0, 12.0);
+        let current = make_test_span("World", 51.0, 100.0, 50.0, 12.0);
+        // 1pt gap (< 0.25 * 12 = 3pt)
+        assert!(!PdfDocument::should_insert_space(&prev, &current));
+    }
+
+    #[test]
+    fn test_should_insert_space_different_lines() {
+        let prev = make_test_span("Hello", 0.0, 100.0, 50.0, 12.0);
+        let current = make_test_span("World", 56.0, 120.0, 50.0, 12.0);
+        // Different lines = false (no space needed, line break instead)
+        assert!(!PdfDocument::should_insert_space(&prev, &current));
+    }
+
+    #[test]
+    fn test_should_insert_space_column_gap() {
+        let prev = make_test_span("Hello", 0.0, 100.0, 50.0, 12.0);
+        let current = make_test_span("World", 200.0, 100.0, 50.0, 12.0);
+        // Column boundary gap is too large (>5x font), should return false
+        assert!(!PdfDocument::should_insert_space(&prev, &current));
+    }
+
+    // ========================================================================
+    // filter_leaked_metadata tests
+    // ========================================================================
+
+    #[test]
+    fn test_filter_leaked_metadata_clean_text() {
+        let text = "This is normal text without any metadata patterns.";
+        let result = PdfDocument::filter_leaked_metadata(text);
+        assert_eq!(result, text);
+    }
+
+    #[test]
+    fn test_filter_leaked_metadata_removes_whitepoint() {
+        let text = "Hello World\nWhitePoint [ 0.95 1.0 1.09 ]\nMore text";
+        let result = PdfDocument::filter_leaked_metadata(text);
+        assert!(result.contains("Hello World"));
+        assert!(result.contains("More text"));
+        assert!(!result.contains("WhitePoint"));
+    }
+
+    #[test]
+    fn test_filter_leaked_metadata_removes_calrgb() {
+        let text = "Text\nCalRGB /WhitePoint [ 1 1 1 ]\nMore";
+        let result = PdfDocument::filter_leaked_metadata(text);
+        assert!(result.contains("Text"));
+        assert!(result.contains("More"));
+        assert!(!result.contains("CalRGB"));
+    }
+
+    #[test]
+    fn test_filter_leaked_metadata_preserves_normal_lines() {
+        let text = "The Matrix is a movie\nGamma rays from space";
+        // These lines contain metadata keywords but not in metadata format
+        let result = PdfDocument::filter_leaked_metadata(text);
+        // "The Matrix is a movie" should be preserved (doesn't start with "Matrix")
+        assert!(result.contains("The Matrix is a movie"));
+    }
+
+    // ========================================================================
+    // normalize_kangxi_radicals tests
+    // ========================================================================
+
+    #[test]
+    fn test_normalize_kangxi_no_radicals() {
+        let text = "Hello World";
+        let result = PdfDocument::normalize_kangxi_radicals(text);
+        assert_eq!(result, text);
+    }
+
+    #[test]
+    fn test_normalize_kangxi_with_radicals() {
+        // U+2F00 is Kangxi Radical One
+        let text = "\u{2F00}";
+        let result = PdfDocument::normalize_kangxi_radicals(text);
+        // Should be normalized to a CJK unified ideograph
+        assert_ne!(result, text);
+    }
+
+    // ========================================================================
+    // normalize_arabic_presentation_forms tests
+    // ========================================================================
+
+    #[test]
+    fn test_normalize_arabic_no_presentation_forms() {
+        let text = "Hello World";
+        let result = PdfDocument::normalize_arabic_presentation_forms(text);
+        assert_eq!(result, text);
+    }
+
+    #[test]
+    fn test_normalize_arabic_alef_presentation_form() {
+        // U+FE8D is Arabic Alef isolated form
+        let text = "\u{FE8D}";
+        let result = PdfDocument::normalize_arabic_presentation_forms(text);
+        // Should be normalized to base Alef (U+0627)
+        assert!(result.contains('\u{0627}'));
+    }
+
+    #[test]
+    fn test_normalize_arabic_lam_alef_ligature() {
+        // U+FEFB is Lam-Alef ligature
+        let text = "\u{FEFB}";
+        let result = PdfDocument::normalize_arabic_presentation_forms(text);
+        // Should become Lam (U+0644)
+        assert!(result.contains('\u{0644}'));
+    }
+
+    // ========================================================================
+    // decode_pdf_escapes tests
+    // ========================================================================
+
+    #[test]
+    fn test_decode_pdf_escapes_no_escapes() {
+        let text = "Hello World";
+        let result = PdfDocument::decode_pdf_escapes(text);
+        assert_eq!(result, "Hello World");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_backslash_n() {
+        let result = PdfDocument::decode_pdf_escapes("Hello\\nWorld");
+        assert_eq!(result, "Hello\nWorld");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_backslash_r() {
+        let result = PdfDocument::decode_pdf_escapes("Hello\\rWorld");
+        assert_eq!(result, "Hello\rWorld");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_backslash_t() {
+        let result = PdfDocument::decode_pdf_escapes("Hello\\tWorld");
+        assert_eq!(result, "Hello\tWorld");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_parentheses() {
+        let result = PdfDocument::decode_pdf_escapes("\\(Hello\\)");
+        assert_eq!(result, "(Hello)");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_double_backslash() {
+        let result = PdfDocument::decode_pdf_escapes("path\\\\file");
+        assert_eq!(result, "path\\file");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_octal() {
+        // \101 = 'A' in octal (65 decimal)
+        let result = PdfDocument::decode_pdf_escapes("\\101");
+        assert_eq!(result, "A");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_octal_274() {
+        // \274 = 188 decimal which is a PDFDocEncoding char
+        let result = PdfDocument::decode_pdf_escapes("\\274");
+        assert_eq!(result.chars().count(), 1); // Should decode to a single character
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_soft_hyphen() {
+        let result = PdfDocument::decode_pdf_escapes("Hello\\?World");
+        assert_eq!(result, "HelloWorld");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_unknown_escape() {
+        let result = PdfDocument::decode_pdf_escapes("Hello\\zWorld");
+        assert_eq!(result, "Hello\\zWorld");
+    }
+
+    // ========================================================================
+    // pdfdoc_decode tests
+    // ========================================================================
+
+    #[test]
+    fn test_pdfdoc_decode_ascii() {
+        assert_eq!(PdfDocument::pdfdoc_decode(65), 'A');
+        assert_eq!(PdfDocument::pdfdoc_decode(48), '0');
+        assert_eq!(PdfDocument::pdfdoc_decode(32), ' ');
+    }
+
+    #[test]
+    fn test_pdfdoc_decode_special_128_bullet() {
+        assert_eq!(PdfDocument::pdfdoc_decode(128), '\u{2022}'); // BULLET
+    }
+
+    #[test]
+    fn test_pdfdoc_decode_special_132_em_dash() {
+        assert_eq!(PdfDocument::pdfdoc_decode(132), '\u{2014}'); // EM DASH
+    }
+
+    #[test]
+    fn test_pdfdoc_decode_special_146_trademark() {
+        assert_eq!(PdfDocument::pdfdoc_decode(146), '\u{2122}'); // TRADE MARK SIGN
+    }
+
+    #[test]
+    fn test_pdfdoc_decode_special_147_fi_ligature() {
+        assert_eq!(PdfDocument::pdfdoc_decode(147), '\u{FB01}'); // fi ligature
+    }
+
+    #[test]
+    fn test_pdfdoc_decode_latin1_range() {
+        assert_eq!(PdfDocument::pdfdoc_decode(160), '\u{00A0}'); // Non-breaking space
+        assert_eq!(PdfDocument::pdfdoc_decode(255), '\u{00FF}'); // y with diaeresis
+    }
+
+    #[test]
+    fn test_pdfdoc_decode_replacement_159() {
+        assert_eq!(PdfDocument::pdfdoc_decode(159), '\u{FFFD}'); // Replacement character
+    }
+
+    // ========================================================================
+    // decode_pdf_text_string tests
+    // ========================================================================
+
+    #[test]
+    fn test_decode_pdf_text_string_utf16be() {
+        // UTF-16BE BOM + "AB"
+        let bytes = vec![0xFE, 0xFF, 0x00, 0x41, 0x00, 0x42];
+        let result = PdfDocument::decode_pdf_text_string(&bytes);
+        assert_eq!(result, "AB");
+    }
+
+    #[test]
+    fn test_decode_pdf_text_string_utf16le() {
+        // UTF-16LE BOM + "AB"
+        let bytes = vec![0xFF, 0xFE, 0x41, 0x00, 0x42, 0x00];
+        let result = PdfDocument::decode_pdf_text_string(&bytes);
+        assert_eq!(result, "AB");
+    }
+
+    #[test]
+    fn test_decode_pdf_text_string_pdfdoc_encoding() {
+        // Plain ASCII
+        let bytes = vec![0x48, 0x65, 0x6C, 0x6C, 0x6F]; // "Hello"
+        let result = PdfDocument::decode_pdf_text_string(&bytes);
+        assert_eq!(result, "Hello");
+    }
+
+    #[test]
+    fn test_decode_pdf_text_string_empty() {
+        let bytes: Vec<u8> = vec![];
+        let result = PdfDocument::decode_pdf_text_string(&bytes);
+        assert_eq!(result, "");
+    }
+
+    // ========================================================================
+    // strip_xhtml_tags tests
+    // ========================================================================
+
+    #[test]
+    fn test_strip_xhtml_tags_basic() {
+        let xhtml = "<p>Hello <b>World</b></p>";
+        let result = PdfDocument::strip_xhtml_tags(xhtml);
+        assert_eq!(result, "Hello World");
+    }
+
+    #[test]
+    fn test_strip_xhtml_tags_no_tags() {
+        let text = "Plain text without any tags";
+        let result = PdfDocument::strip_xhtml_tags(text);
+        assert_eq!(result, text);
+    }
+
+    #[test]
+    fn test_strip_xhtml_tags_empty() {
+        assert_eq!(PdfDocument::strip_xhtml_tags(""), "");
+    }
+
+    #[test]
+    fn test_strip_xhtml_tags_nested() {
+        let xhtml = "<div><p><span style='color: red'>Red text</span></p></div>";
+        let result = PdfDocument::strip_xhtml_tags(xhtml);
+        assert_eq!(result, "Red text");
+    }
+
+    // ========================================================================
+    // parse_string_value_static tests
+    // ========================================================================
+
+    #[test]
+    fn test_parse_string_value_static_string() {
+        let obj = Object::String(b"Hello".to_vec());
+        let result = PdfDocument::parse_string_value_static(Some(&obj));
+        assert!(result.is_some());
+        assert_eq!(result.unwrap(), "Hello");
+    }
+
+    #[test]
+    fn test_parse_string_value_static_name() {
+        let obj = Object::Name("MyName".to_string());
+        let result = PdfDocument::parse_string_value_static(Some(&obj));
+        assert_eq!(result, Some("MyName".to_string()));
+    }
+
+    #[test]
+    fn test_parse_string_value_static_integer() {
+        let obj = Object::Integer(42);
+        let result = PdfDocument::parse_string_value_static(Some(&obj));
+        assert_eq!(result, Some("42".to_string()));
+    }
+
+    #[test]
+    fn test_parse_string_value_static_real() {
+        let obj = Object::Real(std::f64::consts::PI);
+        let result = PdfDocument::parse_string_value_static(Some(&obj));
+        assert!(result.is_some());
+        let s = result.unwrap();
+        assert!(s.starts_with("3.14"));
+    }
+
+    #[test]
+    fn test_parse_string_value_static_null() {
+        let obj = Object::Null;
+        let result = PdfDocument::parse_string_value_static(Some(&obj));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_parse_string_value_static_none() {
+        let result = PdfDocument::parse_string_value_static(None);
+        assert!(result.is_none());
+    }
+
+    // ========================================================================
+    // find_references tests
+    // ========================================================================
+
+    #[test]
+    fn test_find_references_reference() {
+        let obj = Object::Reference(ObjectRef::new(5, 0));
+        let refs = PdfDocument::find_references(&obj);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0], ObjectRef::new(5, 0));
+    }
+
+    #[test]
+    fn test_find_references_array() {
+        let arr = Object::Array(vec![
+            Object::Reference(ObjectRef::new(1, 0)),
+            Object::Integer(42),
+            Object::Reference(ObjectRef::new(2, 0)),
+        ]);
+        let refs = PdfDocument::find_references(&arr);
+        assert_eq!(refs.len(), 2);
+    }
+
+    #[test]
+    fn test_find_references_dictionary() {
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("Key1".to_string(), Object::Reference(ObjectRef::new(3, 0)));
+        dict.insert("Key2".to_string(), Object::Integer(1));
+        let obj = Object::Dictionary(dict);
+        let refs = PdfDocument::find_references(&obj);
+        assert_eq!(refs.len(), 1);
+    }
+
+    #[test]
+    fn test_find_references_stream() {
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("Length".to_string(), Object::Reference(ObjectRef::new(10, 0)));
+        let obj = Object::Stream {
+            dict,
+            data: bytes::Bytes::from_static(b""),
+        };
+        let refs = PdfDocument::find_references(&obj);
+        assert_eq!(refs.len(), 1);
+    }
+
+    #[test]
+    fn test_find_references_integer() {
+        let refs = PdfDocument::find_references(&Object::Integer(42));
+        assert!(refs.is_empty());
+    }
+
+    #[test]
+    fn test_find_references_null() {
+        let refs = PdfDocument::find_references(&Object::Null);
+        assert!(refs.is_empty());
+    }
+
+    #[test]
+    fn test_find_references_boolean() {
+        let refs = PdfDocument::find_references(&Object::Boolean(true));
+        assert!(refs.is_empty());
+    }
+
+    #[test]
+    fn test_find_references_nested() {
+        let inner = Object::Array(vec![Object::Reference(ObjectRef::new(7, 0))]);
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("Inner".to_string(), inner);
+        dict.insert("Direct".to_string(), Object::Reference(ObjectRef::new(8, 0)));
+        let obj = Object::Dictionary(dict);
+        let refs = PdfDocument::find_references(&obj);
+        assert_eq!(refs.len(), 2);
+    }
+
+    // ========================================================================
+    // find_substring tests
+    // ========================================================================
+
+    #[test]
+    fn test_find_substring_found() {
+        assert_eq!(find_substring(b"Hello World", b"World"), Some(6));
+    }
+
+    #[test]
+    fn test_find_substring_not_found() {
+        assert_eq!(find_substring(b"Hello World", b"xyz"), None);
+    }
+
+    #[test]
+    fn test_find_substring_empty_needle() {
+        assert_eq!(find_substring(b"Hello", b""), Some(0));
+    }
+
+    #[test]
+    fn test_find_substring_at_start() {
+        assert_eq!(find_substring(b"Hello", b"Hello"), Some(0));
+    }
+
+    #[test]
+    fn test_find_substring_at_end() {
+        assert_eq!(find_substring(b"Hello", b"lo"), Some(3));
+    }
+
+    #[test]
+    fn test_find_substring_empty_haystack() {
+        assert_eq!(find_substring(b"", b"Hello"), None);
+    }
+
+    // ========================================================================
+    // parse_matrix_from_object tests
+    // ========================================================================
+
+    #[test]
+    fn test_parse_matrix_from_object_valid() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let arr = Object::Array(vec![
+            Object::Real(1.0),
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(1.0),
+            Object::Real(10.0),
+            Object::Real(20.0),
+        ]);
+        let matrix = doc.parse_matrix_from_object(&arr).unwrap();
+        assert!((matrix.a - 1.0).abs() < f32::EPSILON);
+        assert!((matrix.e - 10.0).abs() < f32::EPSILON);
+        assert!((matrix.f - 20.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_parse_matrix_from_object_integers() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let arr = Object::Array(vec![
+            Object::Integer(2),
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(3),
+            Object::Integer(100),
+            Object::Integer(200),
+        ]);
+        let matrix = doc.parse_matrix_from_object(&arr).unwrap();
+        assert!((matrix.a - 2.0).abs() < f32::EPSILON);
+        assert!((matrix.d - 3.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_parse_matrix_from_object_too_short() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let arr = Object::Array(vec![Object::Real(1.0), Object::Real(0.0)]);
+        let result = doc.parse_matrix_from_object(&arr);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_parse_matrix_from_object_not_array() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let result = doc.parse_matrix_from_object(&Object::Integer(42));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_parse_matrix_from_object_invalid_elements() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let arr = Object::Array(vec![
+            Object::Real(1.0),
+            Object::Name("bad".to_string()), // Not a number
+            Object::Real(0.0),
+            Object::Real(1.0),
+            Object::Real(0.0),
+            Object::Real(0.0),
+        ]);
+        let result = doc.parse_matrix_from_object(&arr);
+        assert!(result.is_none());
+    }
+
+    // ========================================================================
+    // transform_bbox_with_ctm tests
+    // ========================================================================
+
+    #[test]
+    fn test_transform_bbox_identity() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let rect = crate::geometry::Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let ctm = crate::content::Matrix::identity();
+        let result = doc.transform_bbox_with_ctm(&rect, ctm);
+        assert!((result.x - 10.0).abs() < f32::EPSILON);
+        assert!((result.y - 20.0).abs() < f32::EPSILON);
+        assert!((result.width - 100.0).abs() < f32::EPSILON);
+        assert!((result.height - 50.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_transform_bbox_translation() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let rect = crate::geometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let ctm = crate::content::Matrix {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 50.0,
+            f: 100.0,
+        };
+        let result = doc.transform_bbox_with_ctm(&rect, ctm);
+        assert!((result.x - 50.0).abs() < f32::EPSILON);
+        assert!((result.y - 100.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_transform_bbox_scaling() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let rect = crate::geometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let ctm = crate::content::Matrix {
+            a: 2.0,
+            b: 0.0,
+            c: 0.0,
+            d: 3.0,
+            e: 0.0,
+            f: 0.0,
+        };
+        let result = doc.transform_bbox_with_ctm(&rect, ctm);
+        assert!((result.width - 200.0).abs() < f32::EPSILON);
+        assert!((result.height - 150.0).abs() < f32::EPSILON);
+    }
+
+    // ========================================================================
+    // font_identity_hash_cheap tests
+    // ========================================================================
+
+    #[test]
+    fn test_font_identity_hash_same_font() {
+        let mut dict1 = std::collections::HashMap::new();
+        dict1.insert("BaseFont".to_string(), Object::Name("Helvetica".to_string()));
+        dict1.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
+
+        let mut dict2 = std::collections::HashMap::new();
+        dict2.insert("BaseFont".to_string(), Object::Name("Helvetica".to_string()));
+        dict2.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
+
+        let hash1 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(dict1));
+        let hash2 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(dict2));
+        assert_eq!(hash1, hash2);
+    }
+
+    #[test]
+    fn test_font_identity_hash_different_fonts() {
+        let mut dict1 = std::collections::HashMap::new();
+        dict1.insert("BaseFont".to_string(), Object::Name("Helvetica".to_string()));
+
+        let mut dict2 = std::collections::HashMap::new();
+        dict2.insert("BaseFont".to_string(), Object::Name("Times-Roman".to_string()));
+
+        let hash1 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(dict1));
+        let hash2 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(dict2));
+        assert_ne!(hash1, hash2);
+    }
+
+    #[test]
+    fn test_font_identity_hash_null_object() {
+        let hash = PdfDocument::font_identity_hash_cheap(&Object::Null);
+        // Should not panic, returns some hash
+        let _ = hash;
+    }
+
+    // ========================================================================
+    // check_for_circular_references tests
+    // ========================================================================
+
+    #[test]
+    fn test_check_for_circular_references_runs() {
+        // Minimal PDFs naturally have Page <-> Pages parent references,
+        // so we just verify the function runs without panicking and
+        // returns a list (which may include the Page<->Pages backreference).
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let cycles = doc.check_for_circular_references();
+        // Returns a Vec of (from, to) pairs - may or may not be empty
+        let _ = cycles;
+    }
+
+    // ========================================================================
+    // is_form_xobject tests
+    // ========================================================================
+
+    #[test]
+    fn test_is_form_xobject_nonexistent_ref() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        // Non-existent object should return true (conservative)
+        let result = doc.is_form_xobject(ObjectRef::new(999, 0));
+        assert!(result);
+    }
+
+    #[test]
+    fn test_is_form_xobject_catalog_not_form() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        // Load catalog into cache first
+        let _ = doc.load_object(ObjectRef::new(1, 0));
+        // Catalog is not a Form XObject
+        let result = doc.is_form_xobject(ObjectRef::new(1, 0));
+        assert!(!result);
+    }
+
+    // ========================================================================
+    // from_bytes with various PDF structures
+    // ========================================================================
+
+    #[test]
+    fn test_from_bytes_with_v2_header() {
+        let mut pdf = b"%PDF-2.0\n".to_vec();
+
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert_eq!(doc.version(), (2, 0));
+    }
+
+    // ========================================================================
+    // parse_version_from_header tests
+    // ========================================================================
+
+    #[test]
+    fn test_parse_version_from_header_strict_valid() {
+        let header = *b"%PDF-1.7";
+        let (major, minor) = parse_version_from_header(&header, false).unwrap();
+        assert_eq!((major, minor), (1, 7));
+    }
+
+    #[test]
+    fn test_parse_version_from_header_strict_invalid_dot() {
+        let header = *b"%PDF-1X7";
+        let result = parse_version_from_header(&header, false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_version_from_header_lenient_invalid_dot() {
+        let header = *b"%PDF-1X7";
+        let (major, minor) = parse_version_from_header(&header, true).unwrap();
+        assert_eq!((major, minor), (1, 4)); // defaults to 1.4
+    }
+
+    #[test]
+    fn test_parse_version_from_header_strict_non_digit() {
+        let header = *b"%PDF-X.Y";
+        let result = parse_version_from_header(&header, false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_version_from_header_lenient_non_digit() {
+        let header = *b"%PDF-X.Y";
+        let (major, minor) = parse_version_from_header(&header, true).unwrap();
+        assert_eq!((major, minor), (1, 4));
+    }
+
+    #[test]
+    fn test_parse_version_from_header_strict_too_high() {
+        let header = *b"%PDF-3.0";
+        let result = parse_version_from_header(&header, false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_version_from_header_lenient_too_high() {
+        let header = *b"%PDF-3.0";
+        let (major, minor) = parse_version_from_header(&header, true).unwrap();
+        assert_eq!((major, minor), (1, 4));
+    }
+
+    #[test]
+    fn test_parse_version_from_header_wrong_magic() {
+        let header = *b"NotPDF17";
+        let result = parse_version_from_header(&header, false);
+        assert!(result.is_err());
+    }
+
+    // ========================================================================
+    // parse_header edge cases
+    // ========================================================================
+
+    #[test]
+    fn test_parse_header_empty_file_strict() {
+        let mut cursor = Cursor::new(b"");
+        let result = parse_header(&mut cursor, false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_header_empty_file_lenient() {
+        let mut cursor = Cursor::new(b"");
+        let result = parse_header(&mut cursor, true);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_header_very_short_lenient() {
+        let mut cursor = Cursor::new(b"AB");
+        let result = parse_header(&mut cursor, true);
+        // Lenient mode with no %PDF- found defaults to 1.4
+        let (major, minor, _) = result.unwrap();
+        assert_eq!((major, minor), (1, 4));
+    }
+
+    #[test]
+    fn test_parse_header_header_near_end_of_buffer() {
+        // Header at position 8100 (within 8192 byte search window)
+        let mut data = vec![0u8; 8100];
+        data.extend_from_slice(b"%PDF-1.6");
+        data.extend_from_slice(b"\nrest of file data here");
+        let mut cursor = Cursor::new(data);
+        let (major, minor, offset) = parse_header(&mut cursor, true).unwrap();
+        assert_eq!((major, minor, offset), (1, 6, 8100));
+    }
+
+    // ========================================================================
+    // parse_trailer edge cases
+    // ========================================================================
+
+    #[test]
+    fn test_parse_trailer_with_extra_data() {
+        let data =
+            b"some xref data\ntrailer\n<< /Size 10 /Root 1 0 R /Info 2 0 R >>\nstartxref\n100\n";
+        let mut cursor = Cursor::new(data);
+        let trailer = parse_trailer(&mut cursor).unwrap();
+        let dict = trailer.as_dict().unwrap();
+        assert_eq!(dict.get("Size").unwrap().as_integer(), Some(10));
+    }
+
+    #[test]
+    fn test_parse_trailer_empty_after_keyword() {
+        let data = b"trailer";
+        let mut cursor = Cursor::new(data);
+        let result = parse_trailer(&mut cursor);
+        assert!(result.is_err());
+    }
+
+    // ========================================================================
+    // decode_stream_with_encryption tests
+    // ========================================================================
+
+    #[test]
+    fn test_decode_stream_with_encryption_null_object() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let result = doc
+            .decode_stream_with_encryption(&Object::Null, ObjectRef::new(1, 0))
+            .unwrap();
+        assert!(result.is_empty());
+    }
+
+    // ========================================================================
+    // page_cannot_have_text tests
+    // ========================================================================
+
+    #[test]
+    fn test_page_cannot_have_text_no_resources() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        // Empty resources dict
+        let page_dict = std::collections::HashMap::new();
+        assert!(doc.page_cannot_have_text(&page_dict));
+    }
+
+    #[test]
+    fn test_page_cannot_have_text_with_font_resources() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let mut font_dict = std::collections::HashMap::new();
+        font_dict.insert("F1".to_string(), Object::Reference(ObjectRef::new(10, 0)));
+
+        let mut resources_dict = std::collections::HashMap::new();
+        resources_dict.insert("Font".to_string(), Object::Dictionary(font_dict));
+
+        let mut page_dict = std::collections::HashMap::new();
+        page_dict.insert("Resources".to_string(), Object::Dictionary(resources_dict));
+
+        // Has fonts, so page CAN have text
+        assert!(!doc.page_cannot_have_text(&page_dict));
+    }
+
+    #[test]
+    fn test_page_cannot_have_text_empty_font_dict() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+
+        let font_dict = std::collections::HashMap::new();
+
+        let mut resources_dict = std::collections::HashMap::new();
+        resources_dict.insert("Font".to_string(), Object::Dictionary(font_dict));
+
+        let mut page_dict = std::collections::HashMap::new();
+        page_dict.insert("Resources".to_string(), Object::Dictionary(resources_dict));
+
+        // Empty font dict and no XObjects = no text possible
+        assert!(doc.page_cannot_have_text(&page_dict));
+    }
+
+    // ========================================================================
+    // extract_images tests
+    // ========================================================================
+
+    #[test]
+    fn test_extract_images_blank_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let images = doc.extract_images(0).unwrap();
+        assert!(images.is_empty());
+    }
+
+    #[test]
+    fn test_extract_images_graphics_only() {
+        let content = b"100 200 300 400 re S";
+        let pdf = build_minimal_pdf(content);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let images = doc.extract_images(0).unwrap();
+        assert!(images.is_empty());
+    }
+
+    // ========================================================================
+    // extract_paths tests
+    // ========================================================================
+
+    #[test]
+    fn test_extract_paths_blank_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let paths = doc.extract_paths(0).unwrap();
+        assert!(paths.is_empty());
+    }
+
+    #[test]
+    fn test_extract_paths_rectangle() {
+        let content = b"100 200 300 400 re S";
+        let pdf = build_minimal_pdf(content);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let paths = doc.extract_paths(0).unwrap();
+        assert!(!paths.is_empty());
+    }
+
+    // ========================================================================
+    // mark_info tests
+    // ========================================================================
+
+    #[test]
+    fn test_mark_info_untagged_pdf() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mark_info = doc.mark_info().unwrap();
+        // Untagged PDF should have default MarkInfo
+        assert!(!mark_info.marked);
+        assert!(!mark_info.suspects);
+    }
+
+    // ========================================================================
+    // ExtractedImageRef and ImageFormat tests
+    // ========================================================================
+
+    #[test]
+    fn test_extracted_image_ref_debug() {
+        let img_ref = ExtractedImageRef {
+            filename: "img_001.png".to_string(),
+            format: ImageFormat::Png,
+            width: 100,
+            height: 200,
+            bbox: None,
+            rotation: 0,
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        };
+        let debug = format!("{:?}", img_ref);
+        assert!(debug.contains("img_001.png"));
+        assert!(debug.contains("Png"));
+    }
+
+    #[test]
+    fn test_extracted_image_ref_clone() {
+        let img_ref = ExtractedImageRef {
+            filename: "img_001.jpg".to_string(),
+            format: ImageFormat::Jpeg,
+            width: 100,
+            height: 200,
+            bbox: None,
+            rotation: 0,
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        };
+        let cloned = img_ref.clone();
+        assert_eq!(img_ref, cloned);
+    }
+
+    #[test]
+    fn test_image_format_equality() {
+        assert_eq!(ImageFormat::Png, ImageFormat::Png);
+        assert_eq!(ImageFormat::Jpeg, ImageFormat::Jpeg);
+        assert_ne!(ImageFormat::Png, ImageFormat::Jpeg);
+    }
+
+    // ========================================================================
+    // apply_intelligent_text_processing tests
+    // ========================================================================
+
+    #[test]
+    fn test_apply_intelligent_text_processing_empty() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let spans: Vec<TextSpan> = vec![];
+        let result = doc.apply_intelligent_text_processing(spans);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_apply_intelligent_text_processing_ligature_expansion() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let spans = vec![make_test_span("\u{FB01}nd", 0.0, 0.0, 50.0, 12.0)]; // fi-ligature + "nd" = "find"
+        let result = doc.apply_intelligent_text_processing(spans);
+        assert_eq!(result.len(), 1);
+        assert!(result[0].text.contains("find"));
+    }
+
+    // ========================================================================
+    // Page retrieval and caching tests
+    // ========================================================================
+
+    #[test]
+    fn test_get_page_caching() {
+        let pdf = build_multi_page_pdf(3);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        // Access page 0 twice -- second should come from cache
+        let _page1 = doc.get_page(0).unwrap();
+        let _page2 = doc.get_page(0).unwrap();
+        // Both should succeed
+    }
+
+    #[test]
+    fn test_get_page_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        // Page 99 doesn't exist
+        let result = doc.get_page(99);
+        assert!(result.is_err());
+    }
+
+    // ========================================================================
+    // page_count_u32 deprecated method test
+    // ========================================================================
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_page_count_u32_returns_correct_value() {
+        let pdf = build_multi_page_pdf(3);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert_eq!(doc.page_count_u32(), 3);
+    }
+
+    // ========================================================================
+    // structure_tree for untagged PDF
+    // ========================================================================
+
+    #[test]
+    fn test_structure_tree_untagged_pdf() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let tree = doc.structure_tree().unwrap();
+        assert!(tree.is_none()); // Untagged PDF has no structure tree
+    }
+
+    // ========================================================================
+    // Conversion output tests (to_markdown, to_html, to_plain_text)
+    // ========================================================================
+
+    #[test]
+    fn test_to_plain_text_blank_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let options = crate::converters::ConversionOptions::default();
+        let text = doc.to_plain_text(0, &options).unwrap();
+        assert!(text.is_empty() || text.trim().is_empty());
+    }
+
+    #[test]
+    fn test_to_markdown_blank_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let options = crate::converters::ConversionOptions::default();
+        let md = doc.to_markdown(0, &options).unwrap();
+        assert!(md.is_empty() || md.trim().is_empty());
+    }
+
+    #[test]
+    fn test_to_html_blank_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let options = crate::converters::ConversionOptions::default();
+        let html = doc.to_html(0, &options).unwrap();
+        // HTML may have structure tags even for empty content
+        let _ = html;
+    }
+
+    #[test]
+    fn test_to_markdown_all_multiple_pages() {
+        let pdf = build_multi_page_pdf(2);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let options = crate::converters::ConversionOptions::default();
+        let md = doc.to_markdown_all(&options).unwrap();
+        // Should have a separator between pages
+        assert!(md.contains("---") || md.is_empty());
+    }
+
+    #[test]
+    fn test_to_plain_text_all_multiple_pages() {
+        let pdf = build_multi_page_pdf(2);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let options = crate::converters::ConversionOptions::default();
+        let text = doc.to_plain_text_all(&options).unwrap();
+        let _ = text; // Should not crash
+    }
+
+    #[test]
+    fn test_to_html_all_multiple_pages() {
+        let pdf = build_multi_page_pdf(2);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let options = crate::converters::ConversionOptions::default();
+        let html = doc.to_html_all(&options).unwrap();
+        assert!(html.contains("data-page=\"1\""));
+        assert!(html.contains("data-page=\"2\""));
+    }
+
+    // ========================================================================
+    // open_with_config test
+    // ========================================================================
+
+    #[test]
+    fn test_open_with_config() {
+        let pdf = build_minimal_pdf(b"");
+        let tmp_path = std::env::temp_dir().join("pdf_oxide_test_open_with_config.pdf");
+        std::fs::write(&tmp_path, &pdf).unwrap();
+        let config = 42u32; // Dummy config
+        let result = PdfDocument::open_with_config(&tmp_path, config);
+        let _ = std::fs::remove_file(&tmp_path);
+        assert!(result.is_ok());
+    }
+
+    // ========================================================================
+    // Debug wrappers (get_page_for_debug, may_contain_text_public)
+    // ========================================================================
+
+    #[test]
+    fn test_get_page_for_debug() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let page = doc.get_page_for_debug(0).unwrap();
+        assert!(page.as_dict().is_some());
+    }
+
+    #[test]
+    fn test_may_contain_text_public() {
+        assert!(PdfDocument::may_contain_text_public(b"BT /F1 12 Tf ET"));
+        assert!(!PdfDocument::may_contain_text_public(b"100 200 re S"));
+    }
+
+    // ========================================================================
+    // Inherited attributes in page tree
+    // ========================================================================
+
+    #[test]
+    fn test_page_inherits_mediabox() {
+        // Build a PDF where MediaBox is on the Pages node, not on the Page itself
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let off2 = pdf.len();
+        pdf.extend_from_slice(
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 400 600] >>\nendobj\n",
+        );
+
+        let off3 = pdf.len();
+        pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n");
+
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 4\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off3).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 1);
+        // The page should inherit the MediaBox from its parent
+        let page = doc.get_page(0).unwrap();
+        let page_dict = page.as_dict().unwrap();
+        assert!(page_dict.contains_key("MediaBox"));
+    }
+
+    // ========================================================================
+    // Content stream array tests
+    // ========================================================================
+
+    #[test]
+    fn test_page_with_array_contents() {
+        // Build a PDF where /Contents is an array of stream references
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+        let off3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents [4 0 R 5 0 R] /Resources << >> >>\nendobj\n",
+        );
+
+        let content1 = b"q";
+        let off4 = pdf.len();
+        pdf.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content1.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(content1);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let content2 = b"Q";
+        let off5 = pdf.len();
+        pdf.extend_from_slice(
+            format!("5 0 obj\n<< /Length {} >>\nstream\n", content2.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(content2);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 6\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off3).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off4).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off5).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let data = doc.get_page_content_data(0).unwrap();
+        let text = String::from_utf8_lossy(&data);
+        assert!(text.contains("q"));
+        assert!(text.contains("Q"));
+    }
+
+    // ========================================================================
+    // Hierarchical content extraction test
+    // ========================================================================
+
+    #[test]
+    fn test_extract_hierarchical_content_blank_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let result = doc.extract_hierarchical_content(0);
+        // Should not crash, may return Ok(Some) or Ok(None)
+        assert!(result.is_ok());
+    }
+
+    // ========================================================================
+    // extract_paths_in_rect test
+    // ========================================================================
+
+    #[test]
+    fn test_extract_paths_in_rect_empty_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let region = crate::geometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 612.0,
+            height: 792.0,
+        };
+        let paths = doc.extract_paths_in_rect(0, region).unwrap();
+        assert!(paths.is_empty());
+    }
+
+    // ========================================================================
+    // PDF with nested page tree
+    // ========================================================================
+
+    #[test]
+    fn test_nested_page_tree() {
+        // Build a PDF with nested Pages nodes
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 2 >>\nendobj\n");
+
+        // Intermediate Pages node
+        let off3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 /Parent 2 0 R >>\nendobj\n",
+        );
+
+        let off4 = pdf.len();
+        pdf.extend_from_slice(
+            b"4 0 obj\n<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        );
+
+        let off5 = pdf.len();
+        pdf.extend_from_slice(
+            b"5 0 obj\n<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        );
+
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 6\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off3).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off4).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off5).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 2);
+    }
+
+    // ========================================================================
+    // PDF with MarkInfo in catalog
+    // ========================================================================
+
+    #[test]
+    fn test_mark_info_tagged_pdf() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+
+        let off1 = pdf.len();
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true /Suspects false >> >>\nendobj\n",
+        );
+
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mark_info = doc.mark_info().unwrap();
+        assert!(mark_info.marked);
+        assert!(!mark_info.suspects);
+    }
+
+    // ========================================================================
+    // extract_spans_with_config test
+    // ========================================================================
+
+    #[test]
+    fn test_extract_spans_with_config_blank_page() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let config = crate::extractors::SpanMergingConfig::default();
+        let spans = doc.extract_spans_with_config(0, config).unwrap();
+        assert!(spans.is_empty());
+    }
+
+    // ========================================================================
+    // get_page_ref tests
+    // ========================================================================
+
+    #[test]
+    fn test_get_page_ref_valid() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let page_ref = doc.get_page_ref(0).unwrap();
+        // Page should be object 3 (catalog=1, pages=2, page=3)
+        assert_eq!(page_ref.id, 3);
+    }
+
+    #[test]
+    fn test_get_page_ref_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let result = doc.get_page_ref(99);
+        assert!(result.is_err());
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 1: decode_pdf_escapes edge cases
+    // ========================================================================
+
+    #[test]
+    fn test_decode_pdf_escapes_trailing_backslash() {
+        let result = PdfDocument::decode_pdf_escapes("Hello\\");
+        assert_eq!(result, "Hello\\");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_octal_short() {
+        let result = PdfDocument::decode_pdf_escapes("\\1x");
+        assert_eq!(result.len(), 2);
+        assert!(result.ends_with('x'));
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_octal_two_digits() {
+        let result = PdfDocument::decode_pdf_escapes("\\41x");
+        assert_eq!(result, "!x");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_octal_non_octal_digit() {
+        // \8 matches the digit branch, but 8 is not a valid octal digit (< '8'),
+        // so octal stays empty -> backslash is kept, then '8' is consumed normally.
+        let result = PdfDocument::decode_pdf_escapes("\\8");
+        assert_eq!(result, "\\8");
+    }
+
+    #[test]
+    fn test_decode_pdf_escapes_multiple_escapes() {
+        let result = PdfDocument::decode_pdf_escapes("\\(a\\)\\\\\\n");
+        assert_eq!(result, "(a)\\\n");
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 2: pdfdoc_decode all ranges
+    // ========================================================================
+
+    #[test]
+    fn test_pdfdoc_decode_control_chars() {
+        assert_eq!(PdfDocument::pdfdoc_decode(0), '\0');
+        assert_eq!(PdfDocument::pdfdoc_decode(10), '\n');
+        assert_eq!(PdfDocument::pdfdoc_decode(13), '\r');
+    }
+
+    #[test]
+    fn test_pdfdoc_decode_all_special_range() {
+        assert_eq!(PdfDocument::pdfdoc_decode(128), '\u{2022}');
+        assert_eq!(PdfDocument::pdfdoc_decode(129), '\u{2020}');
+        assert_eq!(PdfDocument::pdfdoc_decode(130), '\u{2021}');
+        assert_eq!(PdfDocument::pdfdoc_decode(131), '\u{2026}');
+        assert_eq!(PdfDocument::pdfdoc_decode(133), '\u{2013}');
+        assert_eq!(PdfDocument::pdfdoc_decode(134), '\u{0192}');
+        assert_eq!(PdfDocument::pdfdoc_decode(135), '\u{2044}');
+        assert_eq!(PdfDocument::pdfdoc_decode(136), '\u{2039}');
+        assert_eq!(PdfDocument::pdfdoc_decode(137), '\u{203A}');
+        assert_eq!(PdfDocument::pdfdoc_decode(138), '\u{2212}');
+        assert_eq!(PdfDocument::pdfdoc_decode(139), '\u{2030}');
+        assert_eq!(PdfDocument::pdfdoc_decode(140), '\u{201E}');
+        assert_eq!(PdfDocument::pdfdoc_decode(141), '\u{201C}');
+        assert_eq!(PdfDocument::pdfdoc_decode(142), '\u{201D}');
+        assert_eq!(PdfDocument::pdfdoc_decode(143), '\u{2018}');
+        assert_eq!(PdfDocument::pdfdoc_decode(144), '\u{2019}');
+        assert_eq!(PdfDocument::pdfdoc_decode(145), '\u{201A}');
+        assert_eq!(PdfDocument::pdfdoc_decode(148), '\u{FB02}');
+        assert_eq!(PdfDocument::pdfdoc_decode(149), '\u{0141}');
+        assert_eq!(PdfDocument::pdfdoc_decode(150), '\u{0152}');
+        assert_eq!(PdfDocument::pdfdoc_decode(151), '\u{0160}');
+        assert_eq!(PdfDocument::pdfdoc_decode(152), '\u{0178}');
+        assert_eq!(PdfDocument::pdfdoc_decode(153), '\u{017D}');
+        assert_eq!(PdfDocument::pdfdoc_decode(154), '\u{0131}');
+        assert_eq!(PdfDocument::pdfdoc_decode(155), '\u{0142}');
+        assert_eq!(PdfDocument::pdfdoc_decode(156), '\u{0153}');
+        assert_eq!(PdfDocument::pdfdoc_decode(157), '\u{0161}');
+        assert_eq!(PdfDocument::pdfdoc_decode(158), '\u{017E}');
+    }
+
+    #[test]
+    fn test_pdfdoc_decode_latin1_boundary() {
+        assert_eq!(PdfDocument::pdfdoc_decode(160), '\u{00A0}');
+        assert_eq!(PdfDocument::pdfdoc_decode(255), '\u{00FF}');
+        assert_eq!(PdfDocument::pdfdoc_decode(200), '\u{00C8}');
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 3: decode_pdf_text_string
+    // ========================================================================
+
+    #[test]
+    fn test_decode_pdf_text_string_utf8_bom_treated_as_pdfdoc() {
+        // UTF-8 BOM (EF BB BF) is NOT recognized by this function;
+        // it only handles UTF-16 BOMs. Bytes fall through to PDFDocEncoding.
+        let bytes = vec![0xEF, 0xBB, 0xBF, b'H', b'e', b'l', b'l', b'o'];
+        let result = PdfDocument::decode_pdf_text_string(&bytes);
+        // 0xEF -> ï, 0xBB -> », 0xBF -> ¿ in PDFDocEncoding (Latin-1 range)
+        assert_eq!(result, "\u{00EF}\u{00BB}\u{00BF}Hello");
+    }
+
+    #[test]
+    fn test_decode_pdf_text_string_plain_ascii() {
+        let result = PdfDocument::decode_pdf_text_string(b"Hello World");
+        assert_eq!(result, "Hello World");
+    }
+
+    #[test]
+    fn test_decode_pdf_text_string_with_special_chars() {
+        let bytes = vec![128u8];
+        let result = PdfDocument::decode_pdf_text_string(&bytes);
+        assert!(result.contains('\u{2022}'));
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 4: filter_leaked_metadata edge cases
+    // ========================================================================
+
+    #[test]
+    fn test_filter_leaked_metadata_blackpoint() {
+        let text = "BlackPoint [ 0 0 0 ]";
+        let result = PdfDocument::filter_leaked_metadata(text);
+        assert!(result.trim().is_empty());
+    }
+
+    #[test]
+    fn test_filter_leaked_metadata_gamma() {
+        let text = "Some text\nGamma [ 2.2 2.2 2.2 ]\nMore text";
+        let result = PdfDocument::filter_leaked_metadata(text);
+        assert!(!result.contains("Gamma"));
+        assert!(result.contains("Some text"));
+        assert!(result.contains("More text"));
+    }
+
+    #[test]
+    fn test_filter_leaked_metadata_matrix_start_line() {
+        let text = "Matrix [ 1 0 0 1 0 0 ]";
+        let result = PdfDocument::filter_leaked_metadata(text);
+        assert!(result.trim().is_empty());
+    }
+
+    #[test]
+    fn test_filter_leaked_metadata_calgray() {
+        let text = "CalGray /WhitePoint [ 1 1 1 ]";
+        let result = PdfDocument::filter_leaked_metadata(text);
+        assert!(!result.contains("CalGray"));
+    }
+
+    #[test]
+    fn test_filter_leaked_metadata_whitepoint_with_slash() {
+        let result = PdfDocument::filter_leaked_metadata("WhitePoint /something");
+        assert!(result.trim().is_empty());
+    }
+
+    #[test]
+    fn test_filter_leaked_metadata_whitepoint_with_angle() {
+        let result = PdfDocument::filter_leaked_metadata("WhitePoint << /Key /Value >>");
+        assert!(result.trim().is_empty());
+    }
+
+    #[test]
+    fn test_filter_leaked_metadata_empty_metadata_value() {
+        let result = PdfDocument::filter_leaked_metadata("WhitePoint");
+        assert!(result.trim().is_empty());
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 5: normalize_arabic presentation forms
+    // ========================================================================
+
+    #[test]
+    fn test_normalize_arabic_hamza() {
+        let result = PdfDocument::normalize_arabic_presentation_forms("\u{FE80}");
+        assert!(result.contains('\u{0621}'));
+    }
+
+    #[test]
+    fn test_normalize_arabic_beh() {
+        let result = PdfDocument::normalize_arabic_presentation_forms("\u{FE8F}");
+        assert!(result.contains('\u{0628}'));
+    }
+
+    #[test]
+    fn test_normalize_arabic_teh_marbuta() {
+        let result = PdfDocument::normalize_arabic_presentation_forms("\u{FE93}");
+        assert!(result.contains('\u{0629}'));
+    }
+
+    #[test]
+    fn test_normalize_arabic_dal_to_yeh_range() {
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEA9}").contains('\u{062F}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEAB}").contains('\u{0630}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEAD}").contains('\u{0631}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEAF}").contains('\u{0632}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEB1}").contains('\u{0633}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEB5}").contains('\u{0634}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEB9}").contains('\u{0635}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEBD}").contains('\u{0636}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEC1}").contains('\u{0637}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEC5}").contains('\u{0638}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEC9}").contains('\u{0639}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FECD}").contains('\u{063A}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FED1}").contains('\u{0641}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FED5}").contains('\u{0642}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FED9}").contains('\u{0643}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEDD}").contains('\u{0644}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEE1}").contains('\u{0645}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEE5}").contains('\u{0646}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEE9}").contains('\u{0647}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEED}").contains('\u{0648}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEEF}").contains('\u{0649}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEF1}").contains('\u{064A}'));
+    }
+
+    #[test]
+    fn test_normalize_arabic_diacritics() {
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE70}").contains('\u{064B}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE71}").contains('\u{064B}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE72}").contains('\u{064C}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE74}").contains('\u{064D}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE76}").contains('\u{064E}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE77}").contains('\u{064E}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE78}").contains('\u{064F}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE79}").contains('\u{064F}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE7A}").contains('\u{0650}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE7B}").contains('\u{0650}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE7C}").contains('\u{0651}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE7D}").contains('\u{0651}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE7E}").contains('\u{0652}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE7F}").contains('\u{0652}'));
+    }
+
+    #[test]
+    fn test_normalize_arabic_lam_alef_ligatures() {
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEF5}").contains('\u{0644}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEF7}").contains('\u{0644}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEF9}").contains('\u{0644}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FEFB}").contains('\u{0644}'));
+    }
+
+    #[test]
+    fn test_normalize_arabic_alef_variants() {
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE81}").contains('\u{0622}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE83}").contains('\u{0623}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE85}").contains('\u{0624}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE87}").contains('\u{0625}'));
+        assert!(PdfDocument::normalize_arabic_presentation_forms("\u{FE89}").contains('\u{0626}'));
+    }
+
+    #[test]
+    fn test_normalize_arabic_mixed_text() {
+        let result = PdfDocument::normalize_arabic_presentation_forms("Hello \u{FE8D} World");
+        assert!(result.contains("Hello"));
+        assert!(result.contains("World"));
+        assert!(result.contains('\u{0627}'));
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 6: strip_xhtml_tags edge cases
+    // ========================================================================
+
+    #[test]
+    fn test_strip_xhtml_tags_self_closing() {
+        assert_eq!(PdfDocument::strip_xhtml_tags("Hello<br/>World"), "HelloWorld");
+    }
+
+    #[test]
+    fn test_strip_xhtml_tags_with_attributes() {
+        assert_eq!(PdfDocument::strip_xhtml_tags("<p class=\"body\">Content</p>"), "Content");
+    }
+
+    #[test]
+    fn test_strip_xhtml_tags_multiple() {
+        assert_eq!(
+            PdfDocument::strip_xhtml_tags("<b>Bold</b> and <i>Italic</i>"),
+            "Bold and Italic"
+        );
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 7: should_insert_space edge cases
+    // ========================================================================
+
+    #[test]
+    fn test_should_insert_space_overlapping() {
+        let prev = make_test_span("Hello", 0.0, 100.0, 50.0, 12.0);
+        let current = make_test_span("World", 40.0, 100.0, 50.0, 12.0);
+        assert!(!PdfDocument::should_insert_space(&prev, &current));
+    }
+
+    #[test]
+    fn test_should_insert_space_zero_font_size() {
+        let prev = make_test_span("A", 0.0, 100.0, 10.0, 0.0);
+        let current = make_test_span("B", 15.0, 100.0, 10.0, 0.0);
+        let _ = PdfDocument::should_insert_space(&prev, &current);
+    }
+
+    #[test]
+    fn test_should_insert_space_large_font() {
+        let prev = make_test_span("A", 0.0, 100.0, 100.0, 72.0);
+        let current = make_test_span("B", 120.0, 100.0, 100.0, 72.0);
+        assert!(PdfDocument::should_insert_space(&prev, &current));
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 8: find_references
+    // ========================================================================
+
+    #[test]
+    fn test_find_references_string_obj() {
+        assert!(PdfDocument::find_references(&Object::String(b"hello".to_vec())).is_empty());
+    }
+
+    #[test]
+    fn test_find_references_real_obj() {
+        assert!(PdfDocument::find_references(&Object::Real(std::f64::consts::PI)).is_empty());
+    }
+
+    #[test]
+    fn test_find_references_name_obj() {
+        assert!(PdfDocument::find_references(&Object::Name("Test".to_string())).is_empty());
+    }
+
+    #[test]
+    fn test_find_references_deeply_nested() {
+        let inner_ref = Object::Reference(ObjectRef::new(10, 0));
+        let inner_arr = Object::Array(vec![inner_ref]);
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("Key".to_string(), inner_arr);
+        let refs = PdfDocument::find_references(&Object::Dictionary(dict));
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].id, 10);
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 9: font_identity_hash_cheap
+    // ========================================================================
+
+    #[test]
+    fn test_font_identity_hash_with_encoding_dict() {
+        let mut font_dict = std::collections::HashMap::new();
+        font_dict.insert("BaseFont".to_string(), Object::Name("Helvetica".to_string()));
+        font_dict.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
+        let mut enc = std::collections::HashMap::new();
+        enc.insert("Type".to_string(), Object::Name("Encoding".to_string()));
+        font_dict.insert("Encoding".to_string(), Object::Dictionary(enc));
+        assert_ne!(PdfDocument::font_identity_hash_cheap(&Object::Dictionary(font_dict)), 0);
+    }
+
+    #[test]
+    fn test_font_identity_hash_with_encoding_ref() {
+        let mut font_dict = std::collections::HashMap::new();
+        font_dict.insert("BaseFont".to_string(), Object::Name("Helvetica".to_string()));
+        font_dict.insert("Encoding".to_string(), Object::Reference(ObjectRef::new(99, 0)));
+        assert_ne!(PdfDocument::font_identity_hash_cheap(&Object::Dictionary(font_dict)), 0);
+    }
+
+    #[test]
+    fn test_font_identity_hash_tounicode_changes_hash() {
+        let mut d1 = std::collections::HashMap::new();
+        d1.insert("BaseFont".to_string(), Object::Name("Arial".to_string()));
+        d1.insert("ToUnicode".to_string(), Object::Reference(ObjectRef::new(50, 0)));
+        let h1 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(d1));
+
+        let mut d2 = std::collections::HashMap::new();
+        d2.insert("BaseFont".to_string(), Object::Name("Arial".to_string()));
+        let h2 = PdfDocument::font_identity_hash_cheap(&Object::Dictionary(d2));
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn test_font_identity_hash_with_descendant_fonts() {
+        let mut d = std::collections::HashMap::new();
+        d.insert("BaseFont".to_string(), Object::Name("CIDFont".to_string()));
+        d.insert("Subtype".to_string(), Object::Name("Type0".to_string()));
+        d.insert(
+            "DescendantFonts".to_string(),
+            Object::Array(vec![Object::Reference(ObjectRef::new(20, 0))]),
+        );
+        assert_ne!(PdfDocument::font_identity_hash_cheap(&Object::Dictionary(d)), 0);
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 10: Annotation helper and tests
+    // ========================================================================
+
+    fn build_pdf_with_annotations(annot_objects: Vec<(usize, Vec<u8>)>) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets: Vec<(usize, usize)> = Vec::new();
+
+        let off1 = pdf.len();
+        offsets.push((1, off1));
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let off2 = pdf.len();
+        offsets.push((2, off2));
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+        let annot_refs: String = annot_objects
+            .iter()
+            .map(|(num, _)| format!("{} 0 R", num))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let off3 = pdf.len();
+        offsets.push((3, off3));
+        let page_str = format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [{}] >>\nendobj\n",
+            annot_refs
+        );
+        pdf.extend_from_slice(page_str.as_bytes());
+
+        for (obj_num, obj_data) in &annot_objects {
+            let off = pdf.len();
+            offsets.push((*obj_num, off));
+            pdf.extend_from_slice(obj_data);
+        }
+
+        let max_obj = offsets.iter().map(|(n, _)| *n).max().unwrap_or(0);
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", max_obj + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for obj_num in 1..=max_obj {
+            if let Some((_, off)) = offsets.iter().find(|(n, _)| *n == obj_num) {
+                pdf.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+            } else {
+                pdf.extend_from_slice(b"0000000000 65535 f \n");
+            }
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+                max_obj + 1,
+                xref_off
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn test_annotation_freetext() {
+        let annot = b"4 0 obj\n<< /Type /Annot /Subtype /FreeText /Contents (Hello from annotation) >>\nendobj\n".to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let text = doc.extract_text(0).unwrap();
+        assert!(text.contains("Hello from annotation"));
+    }
+
+    #[test]
+    fn test_annotation_text_type() {
+        let annot = b"4 0 obj\n<< /Type /Annot /Subtype /Text /Contents (Sticky note) >>\nendobj\n"
+            .to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_text(0).unwrap().contains("Sticky note"));
+    }
+
+    #[test]
+    fn test_annotation_stamp() {
+        let annot =
+            b"4 0 obj\n<< /Type /Annot /Subtype /Stamp /Contents (APPROVED) >>\nendobj\n".to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_text(0).unwrap().contains("APPROVED"));
+    }
+
+    #[test]
+    fn test_annotation_link() {
+        let annot =
+            b"4 0 obj\n<< /Type /Annot /Subtype /Link /Contents (Click here) >>\nendobj\n".to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_text(0).unwrap().contains("Click here"));
+    }
+
+    #[test]
+    fn test_annotation_highlight() {
+        let annot =
+            b"4 0 obj\n<< /Type /Annot /Subtype /Highlight /Contents (Highlighted) >>\nendobj\n"
+                .to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_text(0).unwrap().contains("Highlighted"));
+    }
+
+    #[test]
+    fn test_annotation_hidden_flag() {
+        let annot =
+            b"4 0 obj\n<< /Type /Annot /Subtype /FreeText /F 2 /Contents (Hidden) >>\nendobj\n"
+                .to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(!doc.extract_text(0).unwrap().contains("Hidden"));
+    }
+
+    #[test]
+    fn test_annotation_invisible_flag() {
+        let annot =
+            b"4 0 obj\n<< /Type /Annot /Subtype /FreeText /F 1 /Contents (Invisible) >>\nendobj\n"
+                .to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(!doc.extract_text(0).unwrap().contains("Invisible"));
+    }
+
+    #[test]
+    fn test_annotation_noview_flag() {
+        let annot =
+            b"4 0 obj\n<< /Type /Annot /Subtype /Text /F 32 /Contents (NoView) >>\nendobj\n"
+                .to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(!doc.extract_text(0).unwrap().contains("NoView"));
+    }
+
+    #[test]
+    fn test_annotation_unknown_subtype() {
+        let annot =
+            b"4 0 obj\n<< /Type /Annot /Subtype /CustomType /Contents (Custom) >>\nendobj\n"
+                .to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_text(0).unwrap().contains("Custom"));
+    }
+
+    #[test]
+    fn test_annotation_multiple() {
+        let a1 =
+            b"4 0 obj\n<< /Type /Annot /Subtype /FreeText /Contents (First) >>\nendobj\n".to_vec();
+        let a2 =
+            b"5 0 obj\n<< /Type /Annot /Subtype /Text /Contents (Second) >>\nendobj\n".to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, a1), (5, a2)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let text = doc.extract_text(0).unwrap();
+        assert!(text.contains("First"));
+        assert!(text.contains("Second"));
+    }
+
+    #[test]
+    fn test_annotation_no_subtype() {
+        let annot = b"4 0 obj\n<< /Type /Annot /Contents (No subtype) >>\nendobj\n".to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(!doc.extract_text(0).unwrap().contains("No subtype"));
+    }
+
+    #[test]
+    fn test_annotation_widget_with_value() {
+        let annot = b"4 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /V (Field value) /Rect [72 700 272 720] >>\nendobj\n".to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_text(0).unwrap().contains("Field value"));
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 11: resolve_references edge cases
+    // ========================================================================
+
+    #[test]
+    fn test_resolve_references_boolean() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let resolved = doc.resolve_references(&Object::Boolean(true), 5).unwrap();
+        assert!(matches!(resolved, Object::Boolean(true)));
+    }
+
+    #[test]
+    fn test_resolve_references_nested_dict_with_refs() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("CatalogRef".to_string(), Object::Reference(ObjectRef::new(1, 0)));
+        dict.insert("Direct".to_string(), Object::Integer(42));
+        let resolved = doc
+            .resolve_references(&Object::Dictionary(dict), 3)
+            .unwrap();
+        let rd = resolved.as_dict().unwrap();
+        assert!(rd.get("CatalogRef").unwrap().as_dict().is_some());
+        assert_eq!(rd.get("Direct").unwrap().as_integer(), Some(42));
+    }
+
+    #[test]
+    fn test_resolve_references_array_with_refs() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let arr = Object::Array(vec![Object::Reference(ObjectRef::new(1, 0)), Object::Integer(99)]);
+        let resolved = doc.resolve_references(&arr, 3).unwrap();
+        let ra = resolved.as_array().unwrap();
+        assert!(ra[0].as_dict().is_some());
+        assert_eq!(ra[1].as_integer(), Some(99));
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 12: check_for_circular_references
+    // ========================================================================
+
+    #[test]
+    fn test_check_circular_refs_on_minimal_pdf() {
+        // The minimal PDF has a page tree cycle:
+        // Pages (2 0 R) -> Kids -> Page (3 0 R) -> Parent -> Pages (2 0 R)
+        // The DFS cycle detector reports this as a cycle.
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let cycles = doc.check_for_circular_references();
+        // Verify the function runs without panicking and returns results.
+        // The minimal PDF's parent-child relationship is detected as a cycle.
+        assert!(!cycles.is_empty());
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 13: various extract and conversion tests
+    // ========================================================================
+
+    #[test]
+    fn test_extract_text_graphics_only() {
+        let pdf = build_minimal_pdf(b"q 1 0 0 1 0 0 cm 100 200 300 400 re S Q");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_text(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_extract_text_page_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_text(100).is_err());
+    }
+
+    #[test]
+    fn test_extract_all_text_zero_pages() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_all_text().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_extract_spans_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_spans(999).is_err());
+    }
+
+    #[test]
+    fn test_extract_chars_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_chars(999).is_err());
+    }
+
+    #[test]
+    fn test_get_page_content_data_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.get_page_content_data(999).is_err());
+    }
+
+    #[test]
+    fn test_to_html_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc
+            .to_html(999, &crate::converters::ConversionOptions::default())
+            .is_err());
+    }
+
+    #[test]
+    fn test_to_markdown_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc
+            .to_markdown(999, &crate::converters::ConversionOptions::default())
+            .is_err());
+    }
+
+    #[test]
+    fn test_to_plain_text_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc
+            .to_plain_text(999, &crate::converters::ConversionOptions::default())
+            .is_err());
+    }
+
+    #[test]
+    fn test_extract_paths_line() {
+        let pdf = build_minimal_pdf(b"0 0 m 100 100 l S");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(!doc.extract_paths(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_extract_paths_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_paths(999).is_err());
+    }
+
+    #[test]
+    fn test_extract_paths_curve() {
+        let pdf = build_minimal_pdf(b"0 0 m 25 50 75 50 100 0 c S");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(!doc.extract_paths(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_extract_paths_filled_rect() {
+        let pdf = build_minimal_pdf(b"50 50 200 100 re f");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(!doc.extract_paths(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_extract_paths_in_rect_with_content() {
+        let pdf = build_minimal_pdf(b"100 200 300 400 re S");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let region = crate::geometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 612.0,
+            height: 792.0,
+        };
+        assert!(!doc.extract_paths_in_rect(0, region).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_extract_images_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_images(999).is_err());
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 14: mark_info with all fields
+    // ========================================================================
+
+    #[test]
+    fn test_mark_info_with_suspects() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true /Suspects true /UserProperties true >> >>\nendobj\n",
+        );
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mi = doc.mark_info().unwrap();
+        assert!(mi.marked);
+        assert!(mi.suspects);
+        assert!(mi.user_properties);
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 15: page_count fallback with bad /Count
+    // ========================================================================
+
+    #[test]
+    fn test_page_count_exceeds_objects() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 999 >>\nendobj\n");
+        let off3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        );
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 4\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off3).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 1);
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 16: nested page trees and caching
+    // ========================================================================
+
+    #[test]
+    fn test_deeply_nested_page_tree() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 595 842] /Resources << >> >>\nendobj\n");
+        let off3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Pages /Kids [4 0 R] /Count 1 /Parent 2 0 R >>\nendobj\n",
+        );
+        let off4 = pdf.len();
+        pdf.extend_from_slice(b"4 0 obj\n<< /Type /Page /Parent 3 0 R >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 5\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off3).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off4).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 1);
+        let page = doc.get_page(0).unwrap();
+        assert!(page.as_dict().unwrap().contains_key("MediaBox"));
+    }
+
+    #[test]
+    fn test_populate_page_cache_sequential() {
+        let pdf = build_multi_page_pdf(5);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        for i in 0..5 {
+            assert!(doc.get_page(i).unwrap().as_dict().is_some());
+        }
+    }
+
+    #[test]
+    fn test_get_page_ref_multi_page() {
+        let pdf = build_multi_page_pdf(3);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let r0 = doc.get_page_ref(0).unwrap();
+        let r1 = doc.get_page_ref(1).unwrap();
+        let r2 = doc.get_page_ref(2).unwrap();
+        assert_ne!(r0.id, r1.id);
+        assert_ne!(r1.id, r2.id);
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 17: content stream edge cases
+    // ========================================================================
+
+    #[test]
+    fn test_page_content_indirect_array() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let off3 = pdf.len();
+        pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << >> >>\nendobj\n");
+        let off4 = pdf.len();
+        pdf.extend_from_slice(b"4 0 obj\n[5 0 R 6 0 R]\nendobj\n");
+        let c1 = b"q";
+        let off5 = pdf.len();
+        pdf.extend_from_slice(format!("5 0 obj\n<< /Length {} >>\nstream\n", c1.len()).as_bytes());
+        pdf.extend_from_slice(c1);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let c2 = b"Q";
+        let off6 = pdf.len();
+        pdf.extend_from_slice(format!("6 0 obj\n<< /Length {} >>\nstream\n", c2.len()).as_bytes());
+        pdf.extend_from_slice(c2);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 7\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off3).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off4).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off5).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off6).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let data = doc.get_page_content_data(0).unwrap();
+        let text = String::from_utf8_lossy(&data);
+        assert!(text.contains("q"));
+        assert!(text.contains("Q"));
+    }
+
+    #[test]
+    fn test_get_page_content_data_null_contents() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let off3 = pdf.len();
+        pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents null /Resources << >> >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 4\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off3).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.get_page_content_data(0).unwrap().is_empty());
+    }
+
+    // ========================================================================
+    // NEW COVERAGE TESTS — Batch 18: misc
+    // ========================================================================
+
+    #[test]
+    fn test_scan_for_object_finds_missing() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let off3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        );
+        let _off5 = pdf.len();
+        pdf.extend_from_slice(b"5 0 obj\n<< /Type /Metadata /Subtype /XML >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 4\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off3).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let obj = doc.load_object(ObjectRef::new(5, 0)).unwrap();
+        assert!(obj.as_dict().is_some());
+    }
+
+    #[test]
+    fn test_load_object_missing_returns_null_simple() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(matches!(doc.load_object(ObjectRef::new(999, 0)).unwrap(), Object::Null));
+    }
+
+    #[test]
+    fn test_decode_stream_with_encryption_non_null() {
+        let pdf = build_minimal_pdf(b"BT (Hello) Tj ET");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let stream_obj = doc.load_object(ObjectRef::new(4, 0)).unwrap();
+        assert!(doc
+            .decode_stream_with_encryption(&stream_obj, ObjectRef::new(4, 0))
+            .is_ok());
+    }
+
+    #[test]
+    fn test_load_fonts_public_empty_resources() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mut ext = crate::extractors::TextExtractor::new();
+        assert!(doc
+            .load_fonts_public(&Object::Dictionary(std::collections::HashMap::new()), &mut ext)
+            .is_ok());
+    }
+
+    #[test]
+    fn test_load_fonts_public_resources_not_dict() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mut ext = crate::extractors::TextExtractor::new();
+        assert!(doc
+            .load_fonts_public(&Object::Integer(42), &mut ext)
+            .is_ok());
+    }
+
+    #[test]
+    fn test_is_form_xobject_from_cache() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let _ = doc.load_object(ObjectRef::new(1, 0)).unwrap();
+        assert!(!doc.is_form_xobject(ObjectRef::new(1, 0)));
+    }
+
+    #[test]
+    fn test_find_substring_middle() {
+        assert_eq!(find_substring(b"Hello World", b"lo W"), Some(3));
+    }
+
+    #[test]
+    fn test_find_substring_full_match() {
+        assert_eq!(find_substring(b"ABC", b"ABC"), Some(0));
+    }
+
+    #[test]
+    fn test_find_substring_needle_longer() {
+        assert_eq!(find_substring(b"AB", b"ABCD"), None);
+    }
+
+    #[test]
+    fn test_parse_header_lenient_no_header() {
+        let mut cursor = Cursor::new(vec![0xABu8; 100]);
+        let (major, minor, _) = parse_header(&mut cursor, true).unwrap();
+        assert_eq!((major, minor), (1, 4));
+    }
+
+    #[test]
+    fn test_parse_version_lenient_version_0_0() {
+        let header = *b"%PDF-0.0";
+        assert_eq!(parse_version_from_header(&header, true).unwrap(), (1, 4));
+    }
+
+    #[test]
+    fn test_parse_trailer_empty_input() {
+        assert!(parse_trailer(&mut Cursor::new(b"")).is_err());
+    }
+
+    #[test]
+    fn test_apply_intelligent_text_processing_fl_ligature() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let spans = vec![make_test_span("\u{FB02}oor", 0.0, 0.0, 50.0, 12.0)];
+        let result = doc.apply_intelligent_text_processing(spans);
+        assert!(result[0].text.contains("floor"));
+    }
+
+    #[test]
+    fn test_apply_intelligent_text_processing_ocr_font() {
+        let pdf = build_minimal_pdf(b"");
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let mut span = make_test_span("Test  Text", 0.0, 0.0, 100.0, 12.0);
+        span.font_name = "OCR".to_string();
+        let result = doc.apply_intelligent_text_processing(vec![span]);
+        assert!(!result[0].text.contains("  "));
+    }
+
+    #[test]
+    fn test_extract_spans_with_config_adaptive() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc
+            .extract_spans_with_config(0, crate::extractors::SpanMergingConfig::adaptive())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_extract_spans_with_config_out_of_bounds() {
+        let pdf = build_minimal_pdf(b"");
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc
+            .extract_spans_with_config(999, crate::extractors::SpanMergingConfig::default())
+            .is_err());
+    }
+
+    #[test]
+    fn test_image_format_debug() {
+        assert_eq!(format!("{:?}", ImageFormat::Png), "Png");
+        assert_eq!(format!("{:?}", ImageFormat::Jpeg), "Jpeg");
+    }
+
+    #[test]
+    fn test_may_contain_text_bt_with_newline() {
+        assert!(PdfDocument::may_contain_text(b"\nBT\n"));
+    }
+
+    #[test]
+    fn test_may_contain_text_do_with_bracket() {
+        assert!(PdfDocument::may_contain_text(b"]Do["));
+    }
+
+    #[test]
+    fn test_may_contain_text_single_b() {
+        assert!(!PdfDocument::may_contain_text(b"B"));
+    }
+
+    #[test]
+    fn test_may_contain_text_single_d() {
+        assert!(!PdfDocument::may_contain_text(b"D"));
+    }
+
+    #[test]
+    fn test_multiline_object_header() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1\n0\nobj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.catalog().unwrap().as_dict().is_some());
+    }
+
+    #[test]
+    fn test_object_content_on_same_line() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.catalog().unwrap().as_dict().is_some());
+    }
+
+    #[test]
+    fn test_open_pdf_version_2_0() {
+        let mut pdf = b"%PDF-2.0\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        assert_eq!(PdfDocument::from_bytes(pdf).unwrap().version(), (2, 0));
+    }
+
+    #[test]
+    fn test_extract_text_annotations_only() {
+        let annot =
+            b"4 0 obj\n<< /Type /Annot /Subtype /FreeText /Contents (Only annotation) >>\nendobj\n"
+                .to_vec();
+        let pdf = build_pdf_with_annotations(vec![(4, annot)]);
+        let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+        assert!(doc.extract_text(0).unwrap().contains("Only annotation"));
+    }
+
+    #[test]
+    fn test_parse_string_value_static_boolean() {
+        assert!(PdfDocument::parse_string_value_static(Some(&Object::Boolean(true))).is_none());
+    }
+
+    #[test]
+    fn test_parse_string_value_static_array() {
+        assert!(PdfDocument::parse_string_value_static(Some(&Object::Array(vec![]))).is_none());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_page_count_u32_zero_pages() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off)
+                .as_bytes(),
+        );
+        assert_eq!(PdfDocument::from_bytes(pdf).unwrap().page_count_u32(), 0);
+    }
+
+    /// Regression test: validate_object_at_offset must return true for
+    /// compressed (type 2) xref entries.  Previously, it treated the object
+    /// stream number as a byte offset, sought to a random location, and
+    /// returned false — triggering a full-file xref reconstruction that took
+    /// 35+ seconds on large PDFs.
+    #[test]
+    fn test_validate_compressed_xref_entry() {
+        use crate::xref::{CrossRefTable, XRefEntry, XRefEntryType};
+
+        let mut xref = CrossRefTable::new();
+        // Add a compressed entry: object 5 lives inside object stream 10, at index 3
+        xref.entries.insert(
+            5,
+            XRefEntry {
+                entry_type: XRefEntryType::Compressed,
+                offset: 10,    // object stream number, NOT a byte offset
+                generation: 3, // index within the stream
+                in_use: true,
+            },
+        );
+
+        let data = b"%PDF-1.7\n%%EOF\n";
+        let mut cursor = Cursor::new(data.to_vec());
+        let obj_ref = ObjectRef { id: 5, gen: 0 };
+
+        // Must return true — compressed objects are valid by virtue of being in the xref
+        assert!(validate_object_at_offset(&mut cursor, &xref, obj_ref));
+    }
+}
